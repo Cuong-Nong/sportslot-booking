@@ -1,0 +1,23 @@
+/* src/styles/global.css — Import reset & tokens dùng chung toàn ứng dụng */
+@import './reset.css';
+@import './tokens.css';
+
+body {
+  font-family: var(--font-sans);
+  font-size: var(--text-base);
+  line-height: 1.5;
+  color: var(--color-text-primary);
+  background-color: var(--color-bg-page);
+  -webkit-font-smoothing: antialiased;
+}
+
+.container {
+  width: 100%;
+  max-width: 1200px;
+  margin-inline: auto;
+  padding-inline: var(--space-4);
+}
+
+.tabularNums {
+  font-variant-numeric: tabular-nums;
+}

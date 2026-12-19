@@ -1,0 +1,284 @@
+@startuml SportSlot_ERD
+title Sơ đồ Thực thể - Liên kết (ERD) PostgreSQL — SportSlot (GR2)
+
+hide circle
+skinparam linetype ortho
+skinparam shadowing false
+skinparam roundcorner 8
+skinparam defaultFontName "Segoe UI"
+skinparam defaultFontSize 11
+skinparam EntityBorderColor #1E293B
+skinparam EntityBackgroundColor #FFFFFF
+skinparam EntityHeaderBackgroundColor #EFF6FF
+skinparam ArrowColor #475569
+
+' ============================================================================
+' 1. XÁC THỰC & NGƯỜI DÙNG
+' ============================================================================
+
+entity "users" as users {
+  * id : UUID <<PK>>
+  --
+  * email : VARCHAR(255) <<UK>>
+  * password_hash : VARCHAR(255)
+  * full_name : VARCHAR(120)
+  * phone : VARCHAR(20)
+  * role : user_role
+  * account_status : account_status
+    skill_level : skill_level
+  * no_show_count : INTEGER
+    restricted_until : TIMESTAMPTZ
+    elo_rating : INTEGER
+  * created_at : TIMESTAMPTZ
+  * updated_at : TIMESTAMPTZ
+}
+
+entity "refresh_tokens" as refresh_tokens {
+  * id : UUID <<PK>>
+  --
+  * user_id : UUID <<FK>>
+  * token_hash : VARCHAR(255) <<UK>>
+    user_agent : VARCHAR(255)
+    ip_address : VARCHAR(45)
+  * expires_at : TIMESTAMPTZ
+    revoked_at : TIMESTAMPTZ
+    replaced_by_token_id : UUID <<FK>>
+  * created_at : TIMESTAMPTZ
+}
+
+' ============================================================================
+' 2. CƠ SỞ (VENUES), SÂN CON, GIỜ MỞ CỬA & BẢNG GIÁ
+' ============================================================================
+
+entity "venues" as venues {
+  * id : UUID <<PK>>
+  --
+  * owner_id : UUID <<FK>>
+  * name : VARCHAR(150)
+  * address : VARCHAR(255)
+  * district : VARCHAR(100)
+  * city : VARCHAR(100)
+  * phone : VARCHAR(20)
+    description : TEXT
+  * amenities : TEXT[]
+  * auto_confirm : BOOLEAN
+  * status : venue_status
+    rejection_reason : VARCHAR(255)
+    approved_by : UUID <<FK>>
+    approved_at : TIMESTAMPTZ
+    latitude : NUMERIC(9,6)
+    longitude : NUMERIC(9,6)
+    avg_rating : NUMERIC(3,2)
+  * review_count : INTEGER
+  * created_at : TIMESTAMPTZ
+  * updated_at : TIMESTAMPTZ
+}
+
+entity "courts" as courts {
+  * id : UUID <<PK>>
+  --
+  * venue_id : UUID <<FK>>
+  * name : VARCHAR(80) <<UK>>
+  * sport_type : VARCHAR(30)
+    surface_type : VARCHAR(50)
+  * is_indoor : BOOLEAN
+  * status : court_status
+  * display_order : SMALLINT
+  * created_at : TIMESTAMPTZ
+  * updated_at : TIMESTAMPTZ
+}
+
+entity "operating_hours" as operating_hours {
+  * id : UUID <<PK>>
+  --
+  * venue_id : UUID <<FK>>
+  * day_of_week : SMALLINT <<UK>>
+  * open_time : TIME
+  * close_time : TIME
+  * is_closed : BOOLEAN
+  * created_at : TIMESTAMPTZ
+  * updated_at : TIMESTAMPTZ
+}
+
+entity "price_rules" as price_rules {
+  * id : UUID <<PK>>
+  --
+  * venue_id : UUID <<FK>>
+    court_id : UUID <<FK>>
+  * day_type : day_type
+  * rate_type : price_rate_type
+  * start_time : TIME
+  * end_time : TIME
+  * hourly_price : INTEGER
+  * created_at : TIMESTAMPTZ
+  * updated_at : TIMESTAMPTZ
+}
+
+' ============================================================================
+' 3. ĐẶT SÂN, KHUNG GIỜ 30 PHÚT & LỊCH SỬ TRẠNG THÁI
+' ============================================================================
+
+entity "bookings" as bookings {
+  * id : UUID <<PK>>
+  --
+  * booking_code : VARCHAR(24) <<UK>>
+  * player_id : UUID <<FK>>
+  * venue_id : UUID <<FK>>
+  * court_id : UUID <<FK>>
+  * play_date : DATE
+  * start_time : TIME
+  * end_time : TIME
+  * play_start_at : TIMESTAMPTZ
+  * play_end_at : TIMESTAMPTZ
+  * slot_count : SMALLINT
+  * status : booking_status
+  * payment_status : payment_status
+  * total_price : INTEGER
+  * deposit_amount : INTEGER
+  * paid_amount : INTEGER
+    hold_expires_at : TIMESTAMPTZ
+    confirm_expires_at : TIMESTAMPTZ
+    submitted_at : TIMESTAMPTZ
+    confirmed_at : TIMESTAMPTZ
+    completed_at : TIMESTAMPTZ
+    rejected_reason : VARCHAR(255)
+    cancelled_by_user_id : UUID <<FK>>
+    cancelled_by_role : user_role
+    cancel_reason : VARCHAR(255)
+    cancelled_at : TIMESTAMPTZ
+    player_note : VARCHAR(500)
+  * booking_type : booking_type
+    recurring_series_id : UUID
+  * version : INTEGER
+  * created_at : TIMESTAMPTZ
+  * updated_at : TIMESTAMPTZ
+}
+
+entity "booking_slots" as booking_slots {
+  * id : UUID <<PK>>
+  --
+  * booking_id : UUID <<FK>>
+  * venue_id : UUID <<FK>>
+  * court_id : UUID <<FK>>
+  * play_date : DATE
+  * slot_start_time : TIME
+  * slot_end_time : TIME
+  * rate_type : price_rate_type
+  * slot_price : INTEGER
+  * is_active : BOOLEAN
+  * created_at : TIMESTAMPTZ
+  * updated_at : TIMESTAMPTZ
+}
+
+entity "booking_status_histories" as booking_status_histories {
+  * id : UUID <<PK>>
+  --
+  * booking_id : UUID <<FK>>
+    from_status : booking_status
+  * to_status : booking_status
+    actor_id : UUID <<FK>>
+  * actor_type : history_actor_type
+    reason : VARCHAR(255)
+    metadata : JSONB
+  * created_at : TIMESTAMPTZ
+}
+
+' ============================================================================
+' 4. GHÉP KÈO (MATCHMAKING) & GHI NHẬN NO-SHOW
+' ============================================================================
+
+entity "match_posts" as match_posts {
+  * id : UUID <<PK>>
+  --
+  * booking_id : UUID <<FK>>
+  * host_user_id : UUID <<FK>>
+  * venue_id : UUID <<FK>>
+  * court_id : UUID <<FK>>
+  * play_date : DATE
+  * start_time : TIME
+  * end_time : TIME
+  * play_start_at : TIMESTAMPTZ
+  * needed_players : SMALLINT
+  * current_joined : SMALLINT
+  * skill_level : skill_level
+    cost_per_player : INTEGER
+    description : VARCHAR(500)
+  * status : match_status
+    closed_at : TIMESTAMPTZ
+    cancelled_reason : VARCHAR(255)
+  * created_at : TIMESTAMPTZ
+  * updated_at : TIMESTAMPTZ
+}
+
+entity "match_requests" as match_requests {
+  * id : UUID <<PK>>
+  --
+  * match_post_id : UUID <<FK>>
+  * requester_id : UUID <<FK>>
+  * requester_skill_level : skill_level
+    message : VARCHAR(300)
+  * status : match_request_status
+  * withdraw_count : SMALLINT
+    response_reason : VARCHAR(255)
+    responded_by : UUID <<FK>>
+    responded_at : TIMESTAMPTZ
+  * created_at : TIMESTAMPTZ
+  * updated_at : TIMESTAMPTZ
+}
+
+entity "no_show_records" as no_show_records {
+  * id : UUID <<PK>>
+  --
+  * user_id : UUID <<FK>>
+  * booking_id : UUID <<FK,UK>>
+  * venue_id : UUID <<FK>>
+  * recorded_by : UUID <<FK>>
+    note : VARCHAR(255)
+  * recorded_at : TIMESTAMPTZ
+}
+
+' ============================================================================
+' QUAN HỆ (RELATIONSHIPS)
+' ============================================================================
+
+users ||--o{ refresh_tokens : "sở hữu"
+users ||--o{ venues : "làm chủ (owner_id)"
+users ||--o{ bookings : "đặt sân (player_id)"
+users ||--o{ match_posts : "tạo kèo (host_user_id)"
+users ||--o{ match_requests : "xin vào kèo (requester_id)"
+users ||--o{ no_show_records : "vi phạm (user_id)"
+
+venues ||--|{ courts : "gồm các sân con"
+venues ||--|{ operating_hours : "giờ mở cửa (1..7)"
+venues ||--|{ price_rules : "bảng giá cơ sở"
+courts |o--o{ price_rules : "ghi đè giá sân"
+
+courts ||--o{ bookings : "được đặt"
+bookings ||--|{ booking_slots : "gồm 2..8 slot 30p"
+bookings ||--|{ booking_status_histories : "lịch sử trạng thái"
+bookings ||--o{ match_posts : "gắn kèo (<=1 active)"
+bookings ||--o| no_show_records : "ghi nhận no-show"
+
+match_posts ||--o{ match_requests : "nhận yêu cầu"
+
+note bottom of booking_slots
+  <b>Partial Unique Index (Chống đặt trùng):</b>
+  UNIQUE (court_id, play_date, slot_start_time)
+  WHERE is_active = TRUE
+end note
+
+note bottom of match_posts
+  <b>Partial Unique Index (BR-14):</b>
+  UNIQUE (booking_id)
+  WHERE status IN ('OPEN', 'FULL')
+  CHECK (current_joined <= needed_players)
+end note
+
+note bottom of bookings
+  <b>Partial Unique Index (BR-08):</b>
+  UNIQUE (player_id) WHERE status = 'HOLD'
+  <b>Điểm neo VietQR ĐATN:</b> payment_status,
+  deposit_amount, paid_amount
+end note
+
+@enduml

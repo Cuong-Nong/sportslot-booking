@@ -1,0 +1,107 @@
+@startuml SportSlot_Booking_State_Machine
+title Máy trạng thái Đơn đặt sân (Booking State Machine) — SportSlot (GR2)
+
+skinparam shadowing false
+skinparam roundcorner 10
+skinparam defaultFontName "Segoe UI"
+skinparam defaultFontSize 11
+skinparam state {
+  BackgroundColor<<Active>> #EFF6FF
+  BorderColor<<Active>> #2563EB
+  BackgroundColor<<Terminal>> #FEF2F2
+  BorderColor<<Terminal>> #DC2626
+  BackgroundColor<<TerminalSuccess>> #ECFDF5
+  BorderColor<<TerminalSuccess>> #059669
+  ArrowColor #334155
+}
+
+' ============================================================================
+' KHAI BÁO 8 TRẠNG THÁI CHUẨN HÓA
+' ============================================================================
+
+state "HOLD" as HOLD <<Active>>
+HOLD : booking_slots.is_active = TRUE
+HOLD : payment_status = UNPAID
+HOLD : hold_expires_at = now + 5 phút (.env)
+
+state "PENDING_CONFIRMATION" as PENDING_CONFIRMATION <<Active>>
+PENDING_CONFIRMATION : booking_slots.is_active = TRUE
+PENDING_CONFIRMATION : payment_status = UNPAID
+PENDING_CONFIRMATION : confirm_expires_at = min(+30p, start - 15p)
+
+state "CONFIRMED" as CONFIRMED <<Active>>
+CONFIRMED : booking_slots.is_active = TRUE
+CONFIRMED : payment_status = UNPAID
+CONFIRMED : Cho phép tạo 1 match_post (OPEN/FULL)
+
+state "REJECTED" as REJECTED <<Terminal>>
+REJECTED : booking_slots.is_active = FALSE
+REJECTED : Bắt buộc rejected_reason (>= 5 ký tự)
+
+state "EXPIRED" as EXPIRED <<Terminal>>
+EXPIRED : booking_slots.is_active = FALSE
+EXPIRED : Worker 15s (FOR UPDATE SKIP LOCKED)
+
+state "CANCELLED" as CANCELLED <<Terminal>>
+CANCELLED : booking_slots.is_active = FALSE
+CANCELLED : Lưu cancelled_by_role (PLAYER / OWNER)
+CANCELLED : Tự động huỷ match_post gắn kèm
+
+state "COMPLETED" as COMPLETED <<TerminalSuccess>>
+COMPLETED : booking_slots.is_active = TRUE (lịch sử)
+COMPLETED : payment_status = PAID_AT_VENUE
+COMPLETED : Ghi nhận doanh thu thực thu
+
+state "NO_SHOW" as NO_SHOW <<Terminal>>
+NO_SHOW : booking_slots.is_active = FALSE
+NO_SHOW : payment_status = UNPAID
+NO_SHOW : +1 no_show_records & kiểm tra khoá 7 ngày
+
+' ============================================================================
+' CÁC CHUYỂN TRẠNG THÁI HỢP LỆ (T-01 .. T-13)
+' ============================================================================
+
+[*] --> HOLD : T-01: PLAYER giữ 2..8 slot 30p\n[Sân ACTIVE, không trùng Index 23505]\n/ emit slot.updated
+
+HOLD --> PENDING_CONFIRMATION : T-02: PLAYER gửi đơn\n[auto_confirm = false, now < hold_expires_at]\n/ emit slot.updated
+
+HOLD --> CONFIRMED : T-03: PLAYER gửi đơn\n[auto_confirm = true, now < hold_expires_at]\n/ emit slot.updated
+
+HOLD --> CANCELLED : T-04: PLAYER huỷ phiên giữ chỗ\n[now < hold_expires_at]\n/ is_active = false, emit slot.released
+
+HOLD --> EXPIRED : T-05: SYSTEM quá hạn HOLD TTL\n[now >= hold_expires_at]\n/ is_active = false, emit slot.released
+
+PENDING_CONFIRMATION --> CONFIRMED : T-06: OWNER xác nhận đơn\n[now < confirm_expires_at]\n/ emit slot.updated
+
+PENDING_CONFIRMATION --> REJECTED : T-07: OWNER từ chối đơn\n[now < confirm_expires_at, lý do >= 5 ký tự]\n/ is_active = false, emit slot.released
+
+PENDING_CONFIRMATION --> CANCELLED : T-08: PLAYER huỷ đơn chờ duyệt\n[now < confirm_expires_at]\n/ is_active = false, emit slot.released
+
+PENDING_CONFIRMATION --> EXPIRED : T-09: SYSTEM quá hạn chờ duyệt\n[now >= confirm_expires_at]\n/ is_active = false, emit slot.released
+
+CONFIRMED --> CANCELLED : T-10: PLAYER huỷ đơn\n[now <= play_start_at - 2 giờ]\n/ is_active = false + huỷ match_post + emit slot.released
+
+CONFIRMED --> CANCELLED : T-11: OWNER huỷ sự cố bất khả kháng\n[now < play_start_at, cancel_reason >= 5 ký tự]\n/ is_active = false + huỷ match_post + KHÔNG tính NO_SHOW
+
+CONFIRMED --> COMPLETED : T-12: OWNER xác nhận đã thu tại sân\n[play_start_at <= now <= play_end_at + 24h]\n/ payment_status = PAID_AT_VENUE
+
+CONFIRMED --> NO_SHOW : T-13: OWNER đánh dấu vắng mặt\n[play_start_at + 15p <= now <= play_end_at + 24h]\n/ is_active = false + ghi no_show_records
+
+' ============================================================================
+' 5 TRẠNG THÁI KẾT THÚC BẤT BIẾN (TERMINAL STATES)
+' ============================================================================
+
+REJECTED --> [*]
+EXPIRED --> [*]
+CANCELLED --> [*]
+COMPLETED --> [*]
+NO_SHOW --> [*]
+
+legend right
+  |= Nhóm màu |= Ý nghĩa |
+  | <#EFF6FF> Xanh dương | Trạng thái đang hoạt động (Active — đang chiếm slot) |
+  | <#ECFDF5> Xanh lá | Trạng thái kết thúc thành công (COMPLETED — PAID_AT_VENUE) |
+  | <#FEF2F2> Đỏ nhạt | Trạng thái kết thúc không hoàn thành (Terminal — cấm đổi ngược) |
+endlegend
+
+@enduml

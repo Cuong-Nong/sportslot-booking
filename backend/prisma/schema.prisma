@@ -1,0 +1,446 @@
+// ============================================================================
+// SportSlot — Prisma Schema (PostgreSQL 16/18)
+// Khớp 100% với thiết kế 12 bảng & 13 ENUM tại docs/02-architecture-and-erd.md
+// Các Partial Unique Index, GIN Index và CHECK constraints được quản lý bằng
+// custom SQL trong prisma/migrations/ để đảm bảo toàn vẹn tuyệt đối ở tầng DB.
+// ============================================================================
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+// ============================================================================
+// 1. ENUMS
+// ============================================================================
+
+enum UserRole {
+  PLAYER
+  OWNER
+  ADMIN
+
+  @@map("user_role")
+}
+
+enum AccountStatus {
+  ACTIVE
+  LOCKED
+
+  @@map("account_status")
+}
+
+enum SkillLevel {
+  BEGINNER
+  INTERMEDIATE
+  ADVANCED
+  ANY
+
+  @@map("skill_level")
+}
+
+enum VenueStatus {
+  PENDING_APPROVAL
+  ACTIVE
+  REJECTED
+  SUSPENDED
+
+  @@map("venue_status")
+}
+
+enum CourtStatus {
+  ACTIVE
+  MAINTENANCE
+  INACTIVE
+
+  @@map("court_status")
+}
+
+enum DayType {
+  WEEKDAY
+  WEEKEND
+
+  @@map("day_type")
+}
+
+enum PriceRateType {
+  NORMAL
+  PEAK
+
+  @@map("price_rate_type")
+}
+
+enum BookingStatus {
+  HOLD
+  PENDING_CONFIRMATION
+  CONFIRMED
+  REJECTED
+  EXPIRED
+  CANCELLED
+  COMPLETED
+  NO_SHOW
+
+  @@map("booking_status")
+}
+
+// Điểm neo thanh toán cho ĐATN (VietQR: DEPOSITED, PAID_ONLINE, REFUNDED)
+enum PaymentStatus {
+  UNPAID
+  PAID_AT_VENUE
+
+  @@map("payment_status")
+}
+
+enum BookingType {
+  SINGLE
+  RECURRING
+
+  @@map("booking_type")
+}
+
+enum HistoryActorType {
+  PLAYER
+  OWNER
+  ADMIN
+  SYSTEM
+
+  @@map("history_actor_type")
+}
+
+enum MatchStatus {
+  OPEN
+  FULL
+  CLOSED
+  CANCELLED
+
+  @@map("match_status")
+}
+
+enum MatchRequestStatus {
+  PENDING
+  APPROVED
+  REJECTED
+  CANCELLED
+
+  @@map("match_request_status")
+}
+
+// ============================================================================
+// 2. XÁC THỰC & NGƯỜI DÙNG
+// ============================================================================
+
+model User {
+  id              String        @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  email           String        @unique(map: "uq_users_email") @db.VarChar(255)
+  passwordHash    String        @map("password_hash") @db.VarChar(255)
+  fullName        String        @map("full_name") @db.VarChar(120)
+  phone           String        @db.VarChar(20)
+  role            UserRole      @default(PLAYER)
+  accountStatus   AccountStatus @default(ACTIVE) @map("account_status")
+  skillLevel      SkillLevel?   @map("skill_level")
+  noShowCount     Int           @default(0) @map("no_show_count")
+  restrictedUntil DateTime?     @map("restricted_until") @db.Timestamptz(6)
+  eloRating       Int?          @map("elo_rating")
+  createdAt       DateTime      @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt       DateTime      @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  refreshTokens          RefreshToken[]
+  ownedVenues            Venue[]                @relation("VenueOwner")
+  approvedVenues         Venue[]                @relation("VenueApprover")
+  playerBookings         Booking[]              @relation("BookingPlayer")
+  cancelledBookings      Booking[]              @relation("BookingCanceller")
+  bookingStatusHistories BookingStatusHistory[]
+  hostedMatches          MatchPost[]
+  matchRequests          MatchRequest[]         @relation("MatchRequester")
+  respondedMatchRequests MatchRequest[]         @relation("MatchRequestResponder")
+  noShowRecords          NoShowRecord[]         @relation("NoShowPlayer")
+  recordedNoShows        NoShowRecord[]         @relation("NoShowRecorder")
+
+  @@map("users")
+}
+
+model RefreshToken {
+  id                String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  userId            String    @map("user_id") @db.Uuid
+  tokenHash         String    @unique(map: "uq_refresh_tokens_hash") @map("token_hash") @db.VarChar(255)
+  userAgent         String?   @map("user_agent") @db.VarChar(255)
+  ipAddress         String?   @map("ip_address") @db.VarChar(45)
+  expiresAt         DateTime  @map("expires_at") @db.Timestamptz(6)
+  revokedAt         DateTime? @map("revoked_at") @db.Timestamptz(6)
+  replacedByTokenId String?   @map("replaced_by_token_id") @db.Uuid
+  createdAt         DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  user            User           @relation(fields: [userId], references: [id], onDelete: Cascade)
+  replacedByToken RefreshToken?  @relation("RefreshTokenRotation", fields: [replacedByTokenId], references: [id], onDelete: SetNull)
+  replacesTokens  RefreshToken[] @relation("RefreshTokenRotation")
+
+  @@map("refresh_tokens")
+}
+
+// ============================================================================
+// 3. CƠ SỞ (VENUES), SÂN CON, GIỜ MỞ CỬA & BẢNG GIÁ
+// ============================================================================
+
+model Venue {
+  id              String      @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  ownerId         String      @map("owner_id") @db.Uuid
+  name            String      @db.VarChar(150)
+  address         String      @db.VarChar(255)
+  district        String      @db.VarChar(100)
+  city            String      @default("Hà Nội") @db.VarChar(100)
+  phone           String      @db.VarChar(20)
+  description     String?     @db.Text
+  amenities       String[]    @default([])
+  autoConfirm     Boolean     @default(false) @map("auto_confirm")
+  status          VenueStatus @default(PENDING_APPROVAL)
+  rejectionReason String?     @map("rejection_reason") @db.VarChar(255)
+  approvedBy      String?     @map("approved_by") @db.Uuid
+  approvedAt      DateTime?   @map("approved_at") @db.Timestamptz(6)
+  latitude        Decimal?    @db.Decimal(9, 6)
+  longitude       Decimal?    @db.Decimal(9, 6)
+  avgRating       Decimal?    @map("avg_rating") @db.Decimal(3, 2)
+  reviewCount     Int         @default(0) @map("review_count")
+  createdAt       DateTime    @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt       DateTime    @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  owner          User            @relation("VenueOwner", fields: [ownerId], references: [id], onDelete: Restrict)
+  approver       User?           @relation("VenueApprover", fields: [approvedBy], references: [id], onDelete: SetNull)
+  courts         Court[]
+  operatingHours OperatingHour[]
+  priceRules     PriceRule[]
+  bookings       Booking[]
+  bookingSlots   BookingSlot[]
+  matchPosts     MatchPost[]
+  noShowRecords  NoShowRecord[]
+
+  @@index([ownerId], map: "idx_venues_owner")
+  @@map("venues")
+}
+
+model Court {
+  id           String      @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  venueId      String      @map("venue_id") @db.Uuid
+  name         String      @db.VarChar(80)
+  sportType    String      @default("BADMINTON") @map("sport_type") @db.VarChar(30)
+  surfaceType  String?     @map("surface_type") @db.VarChar(50)
+  isIndoor     Boolean     @default(true) @map("is_indoor")
+  status       CourtStatus @default(ACTIVE)
+  displayOrder Int         @default(0) @map("display_order") @db.SmallInt
+  createdAt    DateTime    @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt    DateTime    @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  venue        Venue         @relation(fields: [venueId], references: [id], onDelete: Cascade)
+  priceRules   PriceRule[]
+  bookings     Booking[]
+  bookingSlots BookingSlot[]
+  matchPosts   MatchPost[]
+
+  @@unique([venueId, name], map: "uq_courts_venue_name")
+  @@map("courts")
+}
+
+model OperatingHour {
+  id        String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  venueId   String   @map("venue_id") @db.Uuid
+  dayOfWeek Int      @map("day_of_week") @db.SmallInt
+  openTime  DateTime @map("open_time") @db.Time(0)
+  closeTime DateTime @map("close_time") @db.Time(0)
+  isClosed  Boolean  @default(false) @map("is_closed")
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt DateTime @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  venue Venue @relation(fields: [venueId], references: [id], onDelete: Cascade)
+
+  @@unique([venueId, dayOfWeek], map: "uq_operating_hours_venue_dow")
+  @@map("operating_hours")
+}
+
+model PriceRule {
+  id          String        @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  venueId     String        @map("venue_id") @db.Uuid
+  courtId     String?       @map("court_id") @db.Uuid
+  dayType     DayType       @map("day_type")
+  rateType    PriceRateType @map("rate_type")
+  startTime   DateTime      @map("start_time") @db.Time(0)
+  endTime     DateTime      @map("end_time") @db.Time(0)
+  hourlyPrice Int           @map("hourly_price")
+  createdAt   DateTime      @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt   DateTime      @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  venue Venue  @relation(fields: [venueId], references: [id], onDelete: Cascade)
+  court Court? @relation(fields: [courtId], references: [id], onDelete: Cascade)
+
+  @@index([venueId, dayType, courtId, startTime], map: "idx_price_rules_lookup")
+  @@map("price_rules")
+}
+
+// ============================================================================
+// 4. ĐẶT SÂN, KHUNG GIỜ 30 PHÚT & LỊCH SỬ TRẠNG THÁI
+// ============================================================================
+
+model Booking {
+  id                String        @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  bookingCode       String        @unique(map: "uq_bookings_code") @map("booking_code") @db.VarChar(24)
+  playerId          String        @map("player_id") @db.Uuid
+  venueId           String        @map("venue_id") @db.Uuid
+  courtId           String        @map("court_id") @db.Uuid
+  playDate          DateTime      @map("play_date") @db.Date
+  startTime         DateTime      @map("start_time") @db.Time(0)
+  endTime           DateTime      @map("end_time") @db.Time(0)
+  playStartAt       DateTime      @map("play_start_at") @db.Timestamptz(6)
+  playEndAt         DateTime      @map("play_end_at") @db.Timestamptz(6)
+  slotCount         Int           @map("slot_count") @db.SmallInt
+  status            BookingStatus @default(HOLD)
+  paymentStatus     PaymentStatus @default(UNPAID) @map("payment_status")
+  totalPrice        Int           @map("total_price")
+  depositAmount     Int           @default(0) @map("deposit_amount")
+  paidAmount        Int           @default(0) @map("paid_amount")
+  holdExpiresAt     DateTime?     @map("hold_expires_at") @db.Timestamptz(6)
+  confirmExpiresAt  DateTime?     @map("confirm_expires_at") @db.Timestamptz(6)
+  submittedAt       DateTime?     @map("submitted_at") @db.Timestamptz(6)
+  confirmedAt       DateTime?     @map("confirmed_at") @db.Timestamptz(6)
+  completedAt       DateTime?     @map("completed_at") @db.Timestamptz(6)
+  rejectedReason    String?       @map("rejected_reason") @db.VarChar(255)
+  cancelledByUserId String?       @map("cancelled_by_user_id") @db.Uuid
+  cancelledByRole   UserRole?     @map("cancelled_by_role")
+  cancelReason      String?       @map("cancel_reason") @db.VarChar(255)
+  cancelledAt       DateTime?     @map("cancelled_at") @db.Timestamptz(6)
+  playerNote        String?       @map("player_note") @db.VarChar(500)
+  bookingType       BookingType   @default(SINGLE) @map("booking_type")
+  recurringSeriesId String?       @map("recurring_series_id") @db.Uuid
+  version           Int           @default(1)
+  createdAt         DateTime      @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt         DateTime      @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  player          User                   @relation("BookingPlayer", fields: [playerId], references: [id], onDelete: Restrict)
+  venue           Venue                  @relation(fields: [venueId], references: [id], onDelete: Restrict)
+  court           Court                  @relation(fields: [courtId], references: [id], onDelete: Restrict)
+  cancelledByUser User?                  @relation("BookingCanceller", fields: [cancelledByUserId], references: [id], onDelete: SetNull)
+  slots           BookingSlot[]
+  statusHistories BookingStatusHistory[]
+  matchPosts      MatchPost[]
+  noShowRecord    NoShowRecord?
+
+  @@index([venueId, status, playDate(sort: Desc)], map: "idx_bookings_venue_status_date")
+  @@index([playerId, createdAt(sort: Desc)], map: "idx_bookings_player_created")
+  @@map("bookings")
+}
+
+model BookingSlot {
+  id            String        @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  bookingId     String        @map("booking_id") @db.Uuid
+  venueId       String        @map("venue_id") @db.Uuid
+  courtId       String        @map("court_id") @db.Uuid
+  playDate      DateTime      @map("play_date") @db.Date
+  slotStartTime DateTime      @map("slot_start_time") @db.Time(0)
+  slotEndTime   DateTime      @map("slot_end_time") @db.Time(0)
+  rateType      PriceRateType @map("rate_type")
+  slotPrice     Int           @map("slot_price")
+  isActive      Boolean       @default(true) @map("is_active")
+  createdAt     DateTime      @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt     DateTime      @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  booking Booking @relation(fields: [bookingId], references: [id], onDelete: Cascade)
+  venue   Venue   @relation(fields: [venueId], references: [id], onDelete: Restrict)
+  court   Court   @relation(fields: [courtId], references: [id], onDelete: Restrict)
+
+  @@unique([bookingId, slotStartTime], map: "uq_booking_slots_booking_slot")
+  @@index([courtId, playDate, slotStartTime], map: "idx_booking_slots_court_date_time")
+  @@map("booking_slots")
+}
+
+model BookingStatusHistory {
+  id         String           @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  bookingId  String           @map("booking_id") @db.Uuid
+  fromStatus BookingStatus?   @map("from_status")
+  toStatus   BookingStatus    @map("to_status")
+  actorId    String?          @map("actor_id") @db.Uuid
+  actorType  HistoryActorType @map("actor_type")
+  reason     String?          @db.VarChar(255)
+  metadata   Json?            @db.JsonB
+  createdAt  DateTime         @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  booking Booking @relation(fields: [bookingId], references: [id], onDelete: Cascade)
+  actor   User?   @relation(fields: [actorId], references: [id], onDelete: SetNull)
+
+  @@index([bookingId, createdAt(sort: Asc)], map: "idx_booking_status_histories_booking_time")
+  @@map("booking_status_histories")
+}
+
+// ============================================================================
+// 5. GHÉP KÈO (MATCHMAKING) & GHI NHẬN NO-SHOW
+// ============================================================================
+
+model MatchPost {
+  id              String      @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  bookingId       String      @map("booking_id") @db.Uuid
+  hostUserId      String      @map("host_user_id") @db.Uuid
+  venueId         String      @map("venue_id") @db.Uuid
+  courtId         String      @map("court_id") @db.Uuid
+  playDate        DateTime    @map("play_date") @db.Date
+  startTime       DateTime    @map("start_time") @db.Time(0)
+  endTime         DateTime    @map("end_time") @db.Time(0)
+  playStartAt     DateTime    @map("play_start_at") @db.Timestamptz(6)
+  neededPlayers   Int         @map("needed_players") @db.SmallInt
+  currentJoined   Int         @default(0) @map("current_joined") @db.SmallInt
+  skillLevel      SkillLevel  @default(ANY) @map("skill_level")
+  costPerPlayer   Int?        @map("cost_per_player")
+  description     String?     @db.VarChar(500)
+  status          MatchStatus @default(OPEN)
+  closedAt        DateTime?   @map("closed_at") @db.Timestamptz(6)
+  cancelledReason String?     @map("cancelled_reason") @db.VarChar(255)
+  createdAt       DateTime    @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt       DateTime    @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  booking  Booking        @relation(fields: [bookingId], references: [id], onDelete: Restrict)
+  hostUser User           @relation(fields: [hostUserId], references: [id], onDelete: Restrict)
+  venue    Venue          @relation(fields: [venueId], references: [id], onDelete: Restrict)
+  court    Court          @relation(fields: [courtId], references: [id], onDelete: Restrict)
+  requests MatchRequest[]
+
+  @@map("match_posts")
+}
+
+model MatchRequest {
+  id                  String             @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  matchPostId         String             @map("match_post_id") @db.Uuid
+  requesterId         String             @map("requester_id") @db.Uuid
+  requesterSkillLevel SkillLevel         @map("requester_skill_level")
+  message             String?            @db.VarChar(300)
+  status              MatchRequestStatus @default(PENDING)
+  withdrawCount       Int                @default(0) @map("withdraw_count") @db.SmallInt
+  responseReason      String?            @map("response_reason") @db.VarChar(255)
+  respondedBy         String?            @map("responded_by") @db.Uuid
+  respondedAt         DateTime?          @map("responded_at") @db.Timestamptz(6)
+  createdAt           DateTime           @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt           DateTime           @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  matchPost MatchPost @relation(fields: [matchPostId], references: [id], onDelete: Cascade)
+  requester User      @relation("MatchRequester", fields: [requesterId], references: [id], onDelete: Restrict)
+  responder User?     @relation("MatchRequestResponder", fields: [respondedBy], references: [id], onDelete: SetNull)
+
+  @@unique([matchPostId, requesterId], map: "uq_match_requests_post_requester")
+  @@index([matchPostId, status, createdAt(sort: Asc)], map: "idx_match_requests_post_status")
+  @@map("match_requests")
+}
+
+model NoShowRecord {
+  id         String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  userId     String   @map("user_id") @db.Uuid
+  bookingId  String   @unique(map: "uq_no_show_records_booking") @map("booking_id") @db.Uuid
+  venueId    String   @map("venue_id") @db.Uuid
+  recordedBy String   @map("recorded_by") @db.Uuid
+  note       String?  @db.VarChar(255)
+  recordedAt DateTime @default(now()) @map("recorded_at") @db.Timestamptz(6)
+
+  user     User    @relation("NoShowPlayer", fields: [userId], references: [id], onDelete: Restrict)
+  booking  Booking @relation(fields: [bookingId], references: [id], onDelete: Restrict)
+  venue    Venue   @relation(fields: [venueId], references: [id], onDelete: Restrict)
+  recorder User    @relation("NoShowRecorder", fields: [recordedBy], references: [id], onDelete: Restrict)
+
+  @@index([userId, recordedAt(sort: Desc)], map: "idx_no_show_records_user_time")
+  @@map("no_show_records")
+}

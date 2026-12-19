@@ -1,0 +1,131 @@
+@startuml SportSlot_UseCase_Diagram
+title Sơ đồ Use Case tổng quát — Hệ thống đặt sân cầu lông trực tuyến SportSlot (GR2)
+
+left to right direction
+skinparam packageStyle rectangle
+skinparam shadowing false
+skinparam roundcorner 12
+skinparam defaultFontName "Segoe UI"
+skinparam defaultFontSize 12
+skinparam ArrowColor #334155
+skinparam ActorBorderColor #1E293B
+skinparam ActorBackgroundColor #F8FAFC
+skinparam UsecaseBorderColor #2563EB
+skinparam UsecaseBackgroundColor #EFF6FF
+skinparam UsecaseBackgroundColor<<Optional>> #FEF3C7
+skinparam UsecaseBorderColor<<Optional>> #D97706
+skinparam PackageBorderColor #64748B
+skinparam PackageBackgroundColor #FFFFFF
+
+' =========================
+' TÁC NHÂN (ACTORS)
+' =========================
+actor "Người chơi\n(Player)" as Player
+actor "Chủ sân\n(Owner)" as Owner
+actor "Quản trị viên\n(Admin)" as Admin
+actor "Bộ định thời hệ thống\n(Scheduler / TTL)" as Scheduler <<System>>
+
+' =========================
+' BIÊN HỆ THỐNG (SYSTEM BOUNDARY)
+' =========================
+rectangle "Hệ thống SportSlot (Phạm vi GR2)" {
+
+  package "1. Xác thực & Quản trị (Auth & Admin)" as PkgAuth {
+    usecase "UC-01: Đăng ký tài khoản" as UC01
+    usecase "UC-02: Đăng nhập & Làm mới\ntoken JWT" as UC02
+    usecase "UC-03: Quản lý hồ sơ cá nhân &\nXem lịch sử No-show" as UC03
+    usecase "UC-04: Duyệt đăng ký cơ sở /\nchủ sân" as UC04
+    usecase "UC-05: Quản lý tài khoản &\nPhân quyền RBAC" as UC05
+  }
+
+  package "2. Quản lý cơ sở & Bảng giá sân" as PkgVenue {
+    usecase "UC-06: Quản lý thông tin cơ sở,\ntiện ích & chế độ tự xác nhận" as UC06
+    usecase "UC-07: Quản lý sân con &\ntrạng thái bảo trì" as UC07
+    usecase "UC-08: Cấu hình giờ mở cửa &\nbảng giá giờ thường / cao điểm" as UC08
+  }
+
+  package "3. Tìm kiếm, Đặt sân & Lịch thời gian thực" as PkgBooking {
+    usecase "UC-09: Tìm kiếm, lọc cơ sở &\nXem lưới lịch trống theo ngày" as UC09
+    usecase "UC-10: Đặt sân đa khung giờ &\nGiữ chỗ tạm chống trùng (HOLD)" as UC10
+    usecase "UC-11: Xác nhận / Từ chối\nđơn đặt sân" as UC11
+    usecase "UC-12: Huỷ đơn đặt sân\ntheo chính sách thời gian" as UC12
+    usecase "UC-13: Ghi nhận Hoàn thành\n(đã thu tại sân) / No-show" as UC13
+    usecase "UC-14: Tự động hết hạn (EXPIRED)\n& Nhả slot quá hạn TTL / duyệt" as UC14
+    usecase "UC-15: Cập nhật lưới lịch\nthời gian thực (WebSocket/SSE)" as UC15
+  }
+
+  package "4. Ghép kèo tìm người chơi cùng" as PkgMatch {
+    usecase "UC-16: Tạo kèo tìm người chơi\ntừ đơn đã CONFIRMED" as UC16
+    usecase "UC-17: Tìm kiếm kèo &\nGửi yêu cầu xin tham gia" as UC17
+    usecase "UC-18: Duyệt / Từ chối thành viên\n& Tự động đóng kèo đủ người" as UC18
+    usecase "UC-19: Rút yêu cầu / Đóng kèo &\nĐồng bộ huỷ kèo theo đơn đặt" as UC19
+  }
+
+  package "5. Tính năng mở rộng (GR2 Optional)" as PkgOptional {
+    usecase "UC-20: Nhận thông báo\nIn-app / Email" as UC20 <<Optional>>
+    usecase "UC-21: Xem Dashboard doanh thu\n& Tỉ lệ lấp đầy khung giờ" as UC21 <<Optional>>
+    usecase "UC-22: Đặt lịch cố định hằng tuần\ncho nhóm quen" as UC22 <<Optional>>
+    usecase "UC-23: Hạn chế đặt sân do\nvi phạm No-show nhiều lần" as UC23 <<Optional>>
+  }
+}
+
+' =========================
+' LIÊN KẾT TÁC NHÂN BÊN TRÁI (PLAYER & OWNER)
+' =========================
+Player --> UC01
+Player --> UC02
+Player --> UC03
+Player --> UC09
+Player --> UC10
+Player --> UC12
+Player --> UC16
+Player --> UC17
+Player --> UC18
+Player --> UC19
+Player --> UC20
+Player --> UC22
+
+Owner --> UC01
+Owner --> UC02
+Owner --> UC03
+Owner --> UC06
+Owner --> UC07
+Owner --> UC08
+Owner --> UC11
+Owner --> UC13
+Owner --> UC20
+Owner --> UC21
+Owner --> UC22
+
+' =========================
+' LIÊN KẾT TÁC NHÂN BÊN PHẢI (ADMIN & SCHEDULER)
+' =========================
+UC02 <-- Admin
+UC04 <-- Admin
+UC05 <-- Admin
+UC23 <-- Admin
+
+UC14 <-- Scheduler
+UC20 <-- Scheduler
+UC23 <-- Scheduler
+
+' =========================
+' QUAN HỆ INCLUDE / EXTEND
+' =========================
+UC09 ..> UC15 : <<include>>
+UC10 ..> UC15 : <<include>>
+UC11 ..> UC15 : <<include>>
+UC12 ..> UC15 : <<include>>
+UC14 ..> UC15 : <<include>>
+
+UC19 ..> UC12 : <<extend>>
+UC23 ..> UC13 : <<extend>>
+
+legend right
+  |= Ký hiệu |= Ý nghĩa |
+  | <#EFF6FF> Xanh dương | Chức năng bắt buộc (GR2 Core — 9 nhóm MVP) |
+  | <#FEF3C7> Vàng cam | Chức năng mở rộng (GR2 Optional — 4 nhóm) |
+  | Tác nhân Hệ thống | Bộ định thời xử lý tác vụ tự động (TTL / Quét hết hạn) |
+endlegend
+
+@enduml

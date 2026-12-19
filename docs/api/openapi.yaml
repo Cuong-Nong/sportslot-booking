@@ -1,0 +1,2892 @@
+openapi: 3.0.3
+info:
+  title: SportSlot REST API Specification
+  version: 1.0.0
+  description: |
+    Đặc tả hợp đồng REST API cho **SportSlot** — Hệ thống đặt sân cầu lông trực tuyến tích hợp ghép kèo và quản lý lịch đặt theo thời gian thực (GR2).
+
+    ### Quy ước chung
+    - **Base URL:** `/api/v1` (qua Nginx Reverse Proxy).
+    - **Xác thực:** JWT Bearer (`Authorization: Bearer <access_token>`), Access Token 15 phút, Refresh Token 7 ngày (rotation).
+    - **Độ mịn khung giờ:** 1 slot = 30 phút (`:00`, `:30`), đặt tối thiểu 2 slot (60 phút), tối đa 8 slot (4 giờ) liền kề trên cùng 1 sân con.
+    - **8 Trạng thái đơn đặt sân chuẩn:** `HOLD`, `PENDING_CONFIRMATION`, `CONFIRMED`, `REJECTED`, `EXPIRED`, `CANCELLED`, `COMPLETED`, `NO_SHOW`.
+    - **Đồng bộ tên thực thể:** Khớp 100% với `docs/02-architecture-and-erd.md` (`users`, `refresh_tokens`, `venues`, `courts`, `operating_hours`, `price_rules`, `bookings`, `booking_slots`, `booking_status_histories`, `match_posts`, `match_requests`, `no_show_records`).
+    - **Phạm vi:** Đặc tả chi tiết đầy đủ **9 chức năng bắt buộc (GR2 Core)** và đánh dấu `[Phase 4 - Optional]` cho 4 nhóm mở rộng.
+
+servers:
+  - url: http://localhost/api/v1
+    description: Local Docker Compose (Nginx Reverse Proxy)
+  - url: https://api.sportslot.example.com/api/v1
+    description: Staging / Production (HTTPS qua Nginx)
+
+tags:
+  - name: Auth & Profile
+    description: Đăng ký, đăng nhập JWT, làm mới/thu hồi token và quản lý hồ sơ cá nhân (kèm lịch sử no_show_count).
+  - name: Admin
+    description: Kiểm duyệt cơ sở mới (PENDING_APPROVAL -> ACTIVE/REJECTED) và quản lý trạng thái tài khoản.
+  - name: Owner - Venues, Courts & Pricing
+    description: Chủ sân quản lý cơ sở (kèm auto_confirm), sân con, giờ mở cửa và bảng giá khung giờ 30 phút.
+  - name: Player - Discovery & Availability
+    description: Tìm kiếm, lọc cơ sở và truy vấn lưới lịch trống 30 phút theo ngày.
+  - name: Bookings & Lifecycle
+    description: Giữ chỗ tạm (HOLD), gửi đơn, duyệt/từ chối, huỷ (Player & Owner bất khả kháng), Hoàn thành và No-show.
+  - name: Matchmaking
+    description: Tạo kèo gắn đơn CONFIRMED, tìm kiếm kèo mở, xin tham gia và chủ kèo duyệt thành viên.
+  - name: Phase 4 - Optional
+    description: "[Phase 4 - Optional] 4 nhóm tính năng mở rộng GR2 (Thông báo, Dashboard chủ sân, Đặt lịch cố định, Hạn chế No-show)."
+
+paths:
+  # ==========================================================================
+  # 1. AUTH & PROFILE
+  # ==========================================================================
+  /auth/register:
+    post:
+      tags: [Auth & Profile]
+      summary: Đăng ký tài khoản mới (PLAYER hoặc OWNER)
+      description: "**Vai trò được phép:** Public. Tạo tài khoản với mật khẩu băm bcrypt/Argon2. Không cho phép tự đăng ký vai trò `ADMIN`."
+      x-roles: [PUBLIC]
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RegisterRequest'
+      responses:
+        "201":
+          description: Đăng ký thành công
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AuthResponse'
+        "409":
+          $ref: '#/components/responses/ConflictError'
+        "422":
+          $ref: '#/components/responses/ValidationError'
+
+  /auth/login:
+    post:
+      tags: [Auth & Profile]
+      summary: Đăng nhập bằng email & mật khẩu (JWT)
+      description: "**Vai trò được phép:** Public. Áp dụng Rate Limit tối đa 10 lần thất bại / 15 phút / IP (`NFR-10`)."
+      x-roles: [PUBLIC]
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/LoginRequest'
+      responses:
+        "200":
+          description: Đăng nhập thành công, trả Access Token (15p) và Refresh Token (7 ngày)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AuthResponse'
+        "401":
+          $ref: '#/components/responses/UnauthorizedError'
+        "403":
+          $ref: '#/components/responses/ForbiddenError'
+        "429":
+          $ref: '#/components/responses/TooManyRequestsError'
+
+  /auth/refresh:
+    post:
+      tags: [Auth & Profile]
+      summary: Làm mới Access Token & xoay vòng Refresh Token
+      description: "**Vai trò được phép:** Public (yêu cầu `refresh_token` hợp lệ chưa bị thu hồi)."
+      x-roles: [PUBLIC]
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RefreshTokenRequest'
+      responses:
+        "200":
+          description: Cấp cặp Access Token & Refresh Token mới thành công
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TokenPairResponse'
+        "401":
+          $ref: '#/components/responses/UnauthorizedError'
+
+  /auth/logout:
+    post:
+      tags: [Auth & Profile]
+      summary: Đăng xuất & thu hồi Refresh Token
+      description: "**Vai trò được phép:** `PLAYER`, `OWNER`, `ADMIN`. Đánh dấu `revoked_at = NOW()` cho Refresh Token hiện tại."
+      x-roles: [PLAYER, OWNER, ADMIN]
+      security:
+        - BearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RefreshTokenRequest'
+      responses:
+        "204":
+          description: Đăng xuất thành công
+        "401":
+          $ref: '#/components/responses/UnauthorizedError'
+
+  /users/me:
+    get:
+      tags: [Auth & Profile]
+      summary: Xem hồ sơ cá nhân kèm tổng số lần No-show
+      description: "**Vai trò được phép:** `PLAYER`, `OWNER`, `ADMIN`. Trả thông tin từ bảng `users` bao gồm `no_show_count`, `restricted_until` và `skill_level`."
+      x-roles: [PLAYER, OWNER, ADMIN]
+      security:
+        - BearerAuth: []
+      responses:
+        "200":
+          description: Hồ sơ người dùng hiện tại
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/UserProfile'
+        "401":
+          $ref: '#/components/responses/UnauthorizedError'
+    patch:
+      tags: [Auth & Profile]
+      summary: Cập nhật thông tin hồ sơ cá nhân
+      description: "**Vai trò được phép:** `PLAYER`, `OWNER`, `ADMIN`. Không cho phép tự thay đổi `role`, `account_status`, `no_show_count` hay `restricted_until`."
+      x-roles: [PLAYER, OWNER, ADMIN]
+      security:
+        - BearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/UpdateProfileRequest'
+      responses:
+        "200":
+          description: Cập nhật hồ sơ thành công
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/UserProfile'
+        "401":
+          $ref: '#/components/responses/UnauthorizedError'
+        "422":
+          $ref: '#/components/responses/ValidationError'
+
+  /users/me/no-shows:
+    get:
+      tags: [Auth & Profile]
+      summary: Xem lịch sử chi tiết các lần bị ghi nhận No-show
+      description: "**Vai trò được phép:** `PLAYER`. Truy vấn bảng `no_show_records` của người dùng hiện tại."
+      x-roles: [PLAYER]
+      security:
+        - BearerAuth: []
+      parameters:
+        - $ref: '#/components/parameters/PageParam'
+        - $ref: '#/components/parameters/LimitParam'
+      responses:
+        "200":
+          description: Danh sách bản ghi no_show_records
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PaginatedNoShowRecordsResponse'
+        "401":
+          $ref: '#/components/responses/UnauthorizedError'
+        "403":
+          $ref: '#/components/responses/ForbiddenError'
+
+  # ==========================================================================
+  # 2. ADMIN
+  # ==========================================================================
+  /admin/venues:
+    get:
+      tags: [Admin]
+      summary: Danh sách cơ sở để Admin kiểm duyệt / quản trị
+      description: "**Vai trò được phép:** `ADMIN`. Mặc định lọc `status=PENDING_APPROVAL`, kèm số lượng sân con và tình trạng cấu hình bảng giá."
+      x-roles: [ADMIN]
+      security:
+        - BearerAuth: []
+      parameters:
+        - name: status
+          in: query
+          required: false
+          schema:
+            $ref: '#/components/schemas/VenueStatus'
+        - name: district
+          in: query
+          required: false
+          schema:
+            type: string
+        - name: q
+          in: query
+          required: false
+          description: Tìm theo tên cơ sở hoặc tên chủ sân
+          schema:
+            type: string
+        - $ref: '#/components/parameters/PageParam'
+        - $ref: '#/components/parameters/LimitParam'
+      responses:
+        "200":
+          description: Danh sách cơ sở phân trang cho Admin
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PaginatedAdminVenuesResponse'
+        "401":
+          $ref: '#/components/responses/UnauthorizedError'
+        "403":
+          $ref: '#/components/responses/ForbiddenError'
+
+  /admin/venues/{venueId}/approve:
+    post:
+      tags: [Admin]
+      summary: Phê duyệt đăng ký cơ sở (PENDING_APPROVAL -> ACTIVE)
+      description: "**Vai trò được phép:** `ADMIN`. Ghi nhận `approved_by`, `approved_at` và chuyển `venues.status = ACTIVE` (`BR-18`)."
+      x-roles: [ADMIN]
+      security:
+        - BearerAuth: []
+      parameters:
+        - $ref: '#/components/parameters/VenueIdParam'
+      responses:
+        "200":
+          description: Phê duyệt cơ sở thành công
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Venue'
+        "401":
+          $ref: '#/components/responses/UnauthorizedError'
+        "403":
+          $ref: '#/components/responses/ForbiddenError'
+        "404":
+          $ref: '#/components/responses/NotFoundError'
+        "409":
+          $ref: '#/components/responses/ConflictError'
+
+  /admin/venues/{venueId}/reject:
+    post:
+      tags: [Admin]
+      summary: Từ chối đăng ký cơ sở (PENDING_APPROVAL -> REJECTED)
+      description: "**Vai trò được phép:** `ADMIN`. Bắt buộc nhập `rejection_reason` tối thiểu 5 ký tự (khớp ràng buộc `chk_venues_reject_reason`)."
+      x-roles: [ADMIN]
+      security:
+        - BearerAuth: []
+      parameters:
+        - $ref: '#/components/parameters/VenueIdParam'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RejectVenueRequest'
+      responses:
+        "200":
+          description: Từ chối cơ sở thành công
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Venue'
+        "401":
+          $ref: '#/components/responses/UnauthorizedError'
+        "403":
+          $ref: '#/components/responses/ForbiddenError'
+        "404":
+          $ref: '#/components/responses/NotFoundError'
+        "409":
+          $ref: '#/components/responses/ConflictError'
+        "422":
+          $ref: '#/components/responses/ValidationError'
+
+  /admin/users:
+    get:
+      tags: [Admin]
+      summary: Danh sách tài khoản người dùng
+      description: "**Vai trò được phép:** `ADMIN`. Lọc theo `role`, `account_status` hoặc từ khoá email/họ tên."
+      x-roles: [ADMIN]
+      security:
+        - BearerAuth: []
+      parameters:
+        - name: role
+          in: query
+          required: false
+          schema:
+            $ref: '#/components/schemas/UserRole'
+        - name: account_status
+          in: query
+          required: false
+          schema:
+            $ref: '#/components/schemas/AccountStatus'
+        - name: q
+          in: query
+          required: false
+          schema:
+            type: string
+        - $ref: '#/components/parameters/PageParam'
+        - $ref: '#/components/parameters/LimitParam'
+      responses:
+        "200":
+          description: Danh sách người dùng phân trang
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PaginatedUsersResponse'
+        "401":
+          $ref: '#/components/responses/UnauthorizedError'
+        "403":
+          $ref: '#/components/responses/ForbiddenError'
+
+  /admin/users/{userId}/status:
+    patch:
+      tags: [Admin]
+      summary: Khoá hoặc mở khoá tài khoản người dùng
+      description: "**Vai trò được phép:** `ADMIN`. Khi chuyển sang `LOCKED`, tự động thu hồi toàn bộ `refresh_tokens` đang hoạt động của user đó (`US-05`)."
+      x-roles: [ADMIN]
+      security:
+        - BearerAuth: []
+      parameters:
+        - $ref: '#/components/parameters/UserIdParam'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/UpdateUserStatusRequest'
+      responses:
+        "200":
+          description: Cập nhật trạng thái tài khoản thành công
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/UserProfile'
+        "401":
+          $ref: '#/components/responses/UnauthorizedError'
+        "403":
+          $ref: '#/components/responses/ForbiddenError'
+        "404":
+          $ref: '#/components/responses/NotFoundError'
+        "422":
+          $ref: '#/components/responses/ValidationError'
+
+  # ==========================================================================
+  # 3. OWNER — VENUES, COURTS & PRICING
+  # ==========================================================================
+  /owner/venues:
+    get:
+      tags: ["Owner - Venues, Courts & Pricing"]
+      summary: Danh sách cơ sở thuộc quyền sở hữu của Chủ sân
+      description: "**Vai trò được phép:** `OWNER`. Chỉ trả về các bản ghi `venues` có `owner_id == current_user.id`."
+      x-roles: [OWNER]
+      security:
+        - BearerAuth: []
+      responses:
+        "200":
+          description: Danh sách cơ sở của Chủ sân
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data]
+                properties:
+                  data:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/Venue'
+        "401":
+          $ref: '#/components/responses/UnauthorizedError'
+        "403":
+          $ref: '#/components/responses/ForbiddenError'
+    post:
+      tags: ["Owner - Venues, Courts & Pricing"]
+      summary: Tạo cơ sở mới (khởi tạo ở trạng thái PENDING_APPROVAL)
+      description: "**Vai trò được phép:** `OWNER`. Hỗ trợ thiết lập cờ `auto_confirm`. Không có cột `cancellation_cutoff_hours` (mốc 2 giờ cố định toàn hệ thống)."
+      x-roles: [OWNER]
+      security:
+        - BearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateVenueRequest'
+      responses:
+        "201":
+          description: Tạo cơ sở mới thành công (chờ Admin duyệt)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Venue'
+        "401":
+          $ref: '#/components/responses/UnauthorizedError'
+        "403":
+          $ref: '#/components/responses/ForbiddenError'
+        "422":
+          $ref: '#/components/responses/ValidationError'
+
+  /owner/venues/{venueId}:
+    get:
+      tags: ["Owner - Venues, Courts & Pricing"]
+      summary: Xem chi tiết cơ sở của mình kèm sân con, giờ mở cửa & bảng giá
+      description: "**Vai trò được phép:** `OWNER` (phải là `owner_id` của cơ sở)."
+      x-roles: [OWNER]
+      security:
+        - BearerAuth: []
+      parameters:
+        - $ref: '#/components/parameters/VenueIdParam'
+      responses:
+        "200":
+          description: Chi tiết đầy đủ cấu hình cơ sở
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/VenueDetail'
+        "401":
+          $ref: '#/components/responses/UnauthorizedError'
+        "403":
+          $ref: '#/components/responses/ForbiddenError'
+        "404":
+          $ref: '#/components/responses/NotFoundError'
+    patch:
+      tags: ["Owner - Venues, Courts & Pricing"]
+      summary: Cập nhật thông tin cơ sở, tiện ích & chế độ auto_confirm
+      description: "**Vai trò được phép:** `OWNER` (sở hữu cơ sở). Thay đổi `auto_confirm` chỉ áp dụng cho các đơn tạo mới sau thời điểm lưu."
+      x-roles: [OWNER]
+      security:
+        - BearerAuth: []
+      parameters:
+        - $ref: '#/components/parameters/VenueIdParam'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/UpdateVenueRequest'
+      responses:
+        "200":
+          description: Cập nhật cơ sở thành công
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Venue'
+        "401":
+          $ref: '#/components/responses/UnauthorizedError'
+        "403":
+          $ref: '#/components/responses/ForbiddenError'
+        "404":
+          $ref: '#/components/responses/NotFoundError'
+        "422":
+          $ref: '#/components/responses/ValidationError'
+
+  /owner/venues/{venueId}/courts:
+    get:
+      tags: ["Owner - Venues, Courts & Pricing"]
+      summary: Danh sách sân con thuộc cơ sở
+      description: "**Vai trò được phép:** `OWNER` (sở hữu cơ sở)."
+      x-roles: [OWNER]
+      security:
+        - BearerAuth: []
+      parameters:
+        - $ref: '#/components/parameters/VenueIdParam'
+      responses:
+        "200":
+          description: Danh sách sân con
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data]
+                properties:
+                  data:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/Court'
+        "401":
+          $ref: '#/components/responses/UnauthorizedError'
+        "403":
+          $ref: '#/components/responses/ForbiddenError'
+    post:
+      tags: ["Owner - Venues, Courts & Pricing"]
+      summary: Thêm sân con mới vào cơ sở
+      description: "**Vai trò được phép:** `OWNER` (sở hữu cơ sở). Tên sân duy nhất trong phạm vi cơ sở (`uq_courts_venue_name`)."
+      x-roles: [OWNER]
+      security:
+        - BearerAuth: []
+      parameters:
+        - $ref: '#/components/parameters/VenueIdParam'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateCourtRequest'
+      responses:
+        "201":
+          description: Tạo sân con thành công
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Court'
+        "401":
+          $ref: '#/components/responses/UnauthorizedError'
+        "403":
+          $ref: '#/components/responses/ForbiddenError'
+        "409":
+          $ref: '#/components/responses/ConflictError'
+        "422":
+          $ref: '#/components/responses/ValidationError'
+
+  /owner/venues/{venueId}/courts/{courtId}:
+    patch:
+      tags: ["Owner - Venues, Courts & Pricing"]
+      summary: Cập nhật thông tin sân con & trạng thái bảo trì
+      description: "**Vai trò được phép:** `OWNER` (sở hữu cơ sở). Nếu chuyển sang `MAINTENANCE` hoặc `INACTIVE` khi còn đơn `CONFIRMED`/`PENDING_CONFIRMATION` tương lai, trả về `409 Conflict` (`BR-19`)."
+      x-roles: [OWNER]
+      security:
+        - BearerAuth: []
+      parameters:
+        - $ref: '#/components/parameters/VenueIdParam'
+        - $ref: '#/components/parameters/CourtIdParam'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/UpdateCourtRequest'
+      responses:
+        "200":
+          description: Cập nhật sân con thành công
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Court'
+        "401":
+          $ref: '#/components/responses/UnauthorizedError'
+        "403":
+          $ref: '#/components/responses/ForbiddenError'
+        "404":
+          $ref: '#/components/responses/NotFoundError'
+        "409":
+          $ref: '#/components/responses/ConflictError'
+        "422":
+          $ref: '#/components/responses/ValidationError'
+    delete:
+      tags: ["Owner - Venues, Courts & Pricing"]
+      summary: Xoá sân con (chỉ khi chưa có đơn đặt sân liên kết)
+      description: "**Vai trò được phép:** `OWNER` (sở hữu cơ sở). Nếu sân đã từng phát sinh đơn đặt sân, trả `409 Conflict` và yêu cầu chuyển sang `INACTIVE`."
+      x-roles: [OWNER]
+      security:
+        - BearerAuth: []
+      parameters:
+        - $ref: '#/components/parameters/VenueIdParam'
+        - $ref: '#/components/parameters/CourtIdParam'
+      responses:
+        "204":
+          description: Xoá sân con thành công
+        "401":
+          $ref: '#/components/responses/UnauthorizedError'
+        "403":
+          $ref: '#/components/responses/ForbiddenError'
+        "404":
+          $ref: '#/components/responses/NotFoundError'
+        "409":
+          $ref: '#/components/responses/ConflictError'
+
+  /owner/venues/{venueId}/operating-hours:
+    put:
+      tags: ["Owner - Venues, Courts & Pricing"]
+      summary: Thiết lập toàn bộ giờ mở cửa 7 ngày trong tuần
+      description: "**Vai trò được phép:** `OWNER` (sở hữu cơ sở). Truyền đầy đủ 7 bản ghi `day_of_week` (1 = Thứ 2 .. 7 = Chủ nhật). Mọi mốc giờ phải là bội số 30 phút (`:00`, `:30`) và không được thu hẹp đè lên đơn hiện hữu (`BR-19`)."
+      x-roles: [OWNER]
+      security:
+        - BearerAuth: []
+      parameters:
+        - $ref: '#/components/parameters/VenueIdParam'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/UpsertOperatingHoursRequest'
+      responses:
+        "200":
+          description: Lưu giờ mở cửa thành công
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data]
+                properties:
+                  data:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/OperatingHour'
+        "401":
+          $ref: '#/components/responses/UnauthorizedError'
+        "403":
+          $ref: '#/components/responses/ForbiddenError'
+        "409":
+          $ref: '#/components/responses/ConflictError'
+        "422":
+          $ref: '#/components/responses/ValidationError'
+
+  /owner/venues/{venueId}/price-rules:
+    get:
+      tags: ["Owner - Venues, Courts & Pricing"]
+      summary: Lấy toàn bộ bảng giá khung giờ của cơ sở
+      description: "**Vai trò được phép:** `OWNER` (sở hữu cơ sở)."
+      x-roles: [OWNER]
+      security:
+        - BearerAuth: []
+      parameters:
+        - $ref: '#/components/parameters/VenueIdParam'
+        - name: day_type
+          in: query
+          required: false
+          schema:
+            $ref: '#/components/schemas/DayType'
+        - name: court_id
+          in: query
+          required: false
+          schema:
+            type: string
+            format: uuid
+      responses:
+        "200":
+          description: Danh sách quy tắc giá theo khung giờ 30 phút
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data]
+                properties:
+                  data:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/PriceRule'
+        "401":
+          $ref: '#/components/responses/UnauthorizedError'
+        "403":
+          $ref: '#/components/responses/ForbiddenError'
+    put:
+      tags: ["Owner - Venues, Courts & Pricing"]
+      summary: Lưu đồng bộ trọn bộ bảng giá theo day_type (validate phủ kín & không chồng lấn)
+      description: |
+        **Vai trò được phép:** `OWNER` (sở hữu cơ sở).
+        Thay thế nguyên tử toàn bộ dải giá cho một `(venue_id, court_id, day_type)` để hệ thống kiểm tra đồng thời `BR-04`:
+        - Mọi mốc `start_time`, `end_time` là bội số 30 phút (`:00`, `:30`).
+        - Không chồng lấn nhau và phủ kín 100% `operating_hours` của các ngày tương ứng.
+        - `hourly_price` là số nguyên dương chia hết cho `1000` (VNĐ/giờ; đơn giá 1 slot 30p = `hourly_price / 2`).
+        - Thay đổi chỉ áp dụng cho đơn tạo mới (`BR-06`).
+      x-roles: [OWNER]
+      security:
+        - BearerAuth: []
+      parameters:
+        - $ref: '#/components/parameters/VenueIdParam'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ReplacePriceRulesRequest'
+      responses:
+        "200":
+          description: Lưu bảng giá thành công
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data]
+                properties:
+                  data:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/PriceRule'
+        "401":
+          $ref: '#/components/responses/UnauthorizedError'
+        "403":
+          $ref: '#/components/responses/ForbiddenError'
+        "422":
+          $ref: '#/components/responses/ValidationError'
+
+  /owner/venues/{venueId}/price-rules/{ruleId}:
+    patch:
+      tags: ["Owner - Venues, Courts & Pricing"]
+      summary: Cập nhật đơn giá hoặc loại khung giờ của 1 quy tắc giá
+      description: "**Vai trò được phép:** `OWNER` (sở hữu cơ sở). Vẫn kiểm tra không chồng lấn & phủ kín giờ mở cửa."
+      x-roles: [OWNER]
+      security:
+        - BearerAuth: []
+      parameters:
+        - $ref: '#/components/parameters/VenueIdParam'
+        - name: ruleId
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/UpdatePriceRuleRequest'
+      responses:
+        "200":
+          description: Cập nhật quy tắc giá thành công
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PriceRule'
+        "401":
+          $ref: '#/components/responses/UnauthorizedError'
+        "403":
+          $ref: '#/components/responses/ForbiddenError'
+        "404":
+          $ref: '#/components/responses/NotFoundError'
+        "422":
+          $ref: '#/components/responses/ValidationError'
+    delete:
+      tags: ["Owner - Venues, Courts & Pricing"]
+      summary: Xoá 1 quy tắc giá ghi đè theo sân con
+      description: "**Vai trò được phép:** `OWNER` (sở hữu cơ sở). Không cho xoá nếu tạo ra khoảng hở giờ mở cửa trên bảng giá chung của cơ sở."
+      x-roles: [OWNER]
+      security:
+        - BearerAuth: []
+      parameters:
+        - $ref: '#/components/parameters/VenueIdParam'
+        - name: ruleId
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        "204":
+          description: Xoá quy tắc giá thành công
+        "401":
+          $ref: '#/components/responses/UnauthorizedError'
+        "403":
+          $ref: '#/components/responses/ForbiddenError'
+        "404":
+          $ref: '#/components/responses/NotFoundError'
+        "422":
+          $ref: '#/components/responses/ValidationError'
+
+  # ==========================================================================
+  # 4. PLAYER — DISCOVERY & AVAILABILITY
+  # ==========================================================================
+  /venues:
+    get:
+      tags: [Player - Discovery & Availability]
+      summary: Tìm kiếm & lọc danh sách cơ sở đang hoạt động (ACTIVE)
+      description: "**Vai trò được phép:** Public (`PLAYER`, khách chưa đăng nhập). Chỉ trả các cơ sở `status = ACTIVE` đã có tối thiểu 1 sân con `ACTIVE` và bảng giá hợp lệ (`BR-18`). Đáp ứng `NFR-11` (`p95 < 200ms`)."
+      x-roles: [PUBLIC, PLAYER, OWNER, ADMIN]
+      security: []
+      parameters:
+        - name: q
+          in: query
+          required: false
+          description: Tìm theo tên cơ sở hoặc địa chỉ
+          schema:
+            type: string
+        - name: city
+          in: query
+          required: false
+          schema:
+            type: string
+            example: "Hà Nội"
+        - name: district
+          in: query
+          required: false
+          schema:
+            type: string
+            example: "Hai Bà Trưng"
+        - name: min_price
+          in: query
+          required: false
+          description: Giá tối thiểu (VNĐ/giờ)
+          schema:
+            type: integer
+            minimum: 0
+        - name: max_price
+          in: query
+          required: false
+          description: Giá tối đa (VNĐ/giờ)
+          schema:
+            type: integer
+            minimum: 0
+        - name: amenities
+          in: query
+          required: false
+          description: Danh sách tiện ích bắt buộc phải có (VD `amenities=PARKING&amenities=SHOWER`)
+          style: form
+          explode: true
+          schema:
+            type: array
+            items:
+              type: string
+        - name: sort
+          in: query
+          required: false
+          schema:
+            type: string
+            enum: [newest, price_asc, price_desc]
+            default: newest
+        - $ref: '#/components/parameters/PageParam'
+        - $ref: '#/components/parameters/LimitParam'
+      responses:
+        "200":
+          description: Danh sách cơ sở lọc theo tiêu chí (có phân trang)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PaginatedVenueSummaryResponse'
+
+  /venues/{venueId}:
+    get:
+      tags: [Player - Discovery & Availability]
+      summary: Xem chi tiết cơ sở công khai
+      description: "**Vai trò được phép:** Public. Trả thông tin cơ sở `ACTIVE`, danh sách sân con, giờ mở cửa và bảng giá khung giờ."
+      x-roles: [PUBLIC, PLAYER, OWNER, ADMIN]
+      security: []
+      parameters:
+        - $ref: '#/components/parameters/VenueIdParam'
+      responses:
+        "200":
+          description: Chi tiết cơ sở
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/VenueDetail'
+        "404":
+          $ref: '#/components/responses/NotFoundError'
+
+  /venues/{venueId}/availability:
+    get:
+      tags: [Player - Discovery & Availability]
+      summary: Lấy lưới lịch trống theo ngày (các ô 30 phút của mọi sân con)
+      description: |
+        **Vai trò được phép:** Public (nếu có kèm Bearer JWT hợp lệ, hệ thống đánh dấu `is_mine: true` cho các slot thuộc đơn `HOLD`/`BOOKED` của chính người chơi).
+        - Ngày `date` phải nằm trong phạm vi từ hôm nay đến 14 ngày tới (`BR-03`).
+        - Tự động lọc bỏ hiển thị các đơn `HOLD`/`PENDING_CONFIRMATION` đã quá hạn (`expires_at <= NOW()`) để không lộ độ trễ Worker 15s.
+        - Trả về `server_time` để Frontend hiệu chỉnh đồng hồ đếm ngược TTL chống lệch đồng hồ máy khách.
+      x-roles: [PUBLIC, PLAYER, OWNER, ADMIN]
+      security:
+        - {}
+        - BearerAuth: []
+      parameters:
+        - $ref: '#/components/parameters/VenueIdParam'
+        - name: date
+          in: query
+          required: true
+          description: Ngày cần xem lịch (`YYYY-MM-DD`, múi giờ `Asia/Ho_Chi_Minh`)
+          schema:
+            type: string
+            format: date
+            example: "2026-12-25"
+      responses:
+        "200":
+          description: Snapshot lưới lịch 30 phút theo từng sân con
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/VenueAvailabilityResponse'
+        "404":
+          $ref: '#/components/responses/NotFoundError'
+        "422":
+          $ref: '#/components/responses/ValidationError'
+
+  # ==========================================================================
+  # 5. BOOKINGS & LIFECYCLE
+  # ==========================================================================
+  /bookings/hold:
+    post:
+      tags: [Bookings & Lifecycle]
+      summary: Tạo giữ chỗ tạm (HOLD — TTL 5 phút) chống đặt trùng đồng thời
+      description: |
+        **Vai trò được phép:** `PLAYER`.
+        - Nhận mảng 2–8 khung giờ 30 phút liền kề trên cùng 1 `court_id` và `play_date`.
+        - Bảo vệ 2 lớp: sắp xếp `slot_start_time ASC` trong transaction + Partial Unique Index `uq_booking_slots_active_slot` (bắt SQLSTATE `23505`).
+        - Khởi tạo `status = HOLD`, `payment_status = UNPAID`, `hold_expires_at = NOW() + BOOKING_HOLD_TTL_SECONDS`.
+        - Sau khi commit thành công, phát sự kiện Socket.IO `slot:updated` (`status = HOLD`) tới phòng `venue:{venueId}:date:{playDate}`.
+        - Áp dụng Rate Limit tối đa 10 yêu cầu / phút / tài khoản (`NFR-10`).
+      x-roles: [PLAYER]
+      security:
+        - BearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateBookingHoldRequest'
+      responses:
+        "201":
+          description: Giữ chỗ tạm thành công (HOLD)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/BookingDetail'
+        "401":
+          $ref: '#/components/responses/UnauthorizedError'
+        "403":
+          description: Tài khoản sai vai trò hoặc đang bị hạn chế do No-show nhiều lần (`USER_RESTRICTED_NO_SHOW`)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        "409":
+          description: Trùng khung giờ (`SLOT_UNAVAILABLE` kèm `details.conflicting_slots`) hoặc đã có đơn HOLD khác (`ACTIVE_HOLD_EXISTS`)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+              example:
+                statusCode: 409
+                errorCode: "SLOT_UNAVAILABLE"
+                message: "Một hoặc nhiều khung giờ bạn chọn vừa được người khác giữ chỗ."
+                details:
+                  conflicting_slots: ["19:00"]
+                timestamp: "2026-12-25T10:00:01.245Z"
+        "422":
+          $ref: '#/components/responses/ValidationError'
+        "429":
+          $ref: '#/components/responses/TooManyRequestsError'
+
+  /bookings/{id}/submit:
+    post:
+      tags: [Bookings & Lifecycle]
+      summary: Xác nhận gửi đơn từ phiên HOLD
+      description: |
+        **Vai trò được phép:** `PLAYER` (chủ đơn).
+        - Nếu `venue.auto_confirm = false`: chuyển `HOLD -> PENDING_CONFIRMATION` và tính `confirm_expires_at = LEAST(NOW() + 30p, play_start_at - 15p)` (`T-02`).
+        - Nếu `venue.auto_confirm = true`: chuyển thẳng `HOLD -> CONFIRMED` (`T-03`).
+        - Nếu đã quá `hold_expires_at`, trả `409 Conflict` (`HOLD_EXPIRED`).
+      x-roles: [PLAYER]
+      security:
+        - BearerAuth: []
+      parameters:
+        - $ref: '#/components/parameters/BookingIdParam'
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/SubmitBookingRequest'
+      responses:
+        "200":
+          description: Gửi đơn thành công (PENDING_CONFIRMATION hoặc CONFIRMED)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/BookingDetail'
+        "401":
+          $ref: '#/components/responses/UnauthorizedError'
+        "403":
+          $ref: '#/components/responses/ForbiddenError'
+        "404":
+          $ref: '#/components/responses/NotFoundError'
+        "409":
+          $ref: '#/components/responses/ConflictError'
+
+  /bookings/{id}/confirm:
+    post:
+      tags: [Bookings & Lifecycle]
+      summary: Chủ sân xác nhận đơn (PENDING_CONFIRMATION -> CONFIRMED)
+      description: "**Vai trò được phép:** `OWNER` (sở hữu cơ sở). Thực thi với `SELECT ... FOR UPDATE`, yêu cầu `now < confirm_expires_at` (`T-06`)."
+      x-roles: [OWNER]
+      security:
+        - BearerAuth: []
+      parameters:
+        - $ref: '#/components/parameters/BookingIdParam'
+      responses:
+        "200":
+          description: Xác nhận đơn thành công
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/BookingDetail'
+        "401":
+          $ref: '#/components/responses/UnauthorizedError'
+        "403":
+          $ref: '#/components/responses/ForbiddenError'
+        "404":
+          $ref: '#/components/responses/NotFoundError'
+        "409":
+          $ref: '#/components/responses/ConflictError'
+
+  /bookings/{id}/reject:
+    post:
+      tags: [Bookings & Lifecycle]
+      summary: Chủ sân từ chối đơn (PENDING_CONFIRMATION -> REJECTED)
+      description: "**Vai trò được phép:** `OWNER` (sở hữu cơ sở). Bắt buộc nhập `rejected_reason` tối thiểu 5 ký tự (`T-07`). Nhả `booking_slots.is_active = false` và phát `slot:updated`."
+      x-roles: [OWNER]
+      security:
+        - BearerAuth: []
+      parameters:
+        - $ref: '#/components/parameters/BookingIdParam'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RejectBookingRequest'
+      responses:
+        "200":
+          description: Từ chối đơn và nhả slot thành công
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/BookingDetail'
+        "401":
+          $ref: '#/components/responses/UnauthorizedError'
+        "403":
+          $ref: '#/components/responses/ForbiddenError'
+        "404":
+          $ref: '#/components/responses/NotFoundError'
+        "409":
+          $ref: '#/components/responses/ConflictError'
+        "422":
+          $ref: '#/components/responses/ValidationError'
+
+  /bookings/{id}/cancel:
+    post:
+      tags: [Bookings & Lifecycle]
+      summary: Người chơi huỷ đơn đặt sân theo chính sách thời gian
+      description: |
+        **Vai trò được phép:** `PLAYER` (chủ đơn).
+        - `HOLD` / `PENDING_CONFIRMATION`: huỷ bất kỳ lúc nào (`T-04`, `T-08`).
+        - `CONFIRMED`: chỉ cho phép nếu `now <= play_start_at - 2 hours` (`T-10`, cố định toàn hệ thống). Nếu trễ hơn trả `422` (`CANCELLATION_WINDOW_PASSED`).
+        - Ghi `cancelled_by_role = PLAYER`, nhả slot và tự động huỷ `match_post` gắn kèm (nếu có) trong cùng transaction.
+      x-roles: [PLAYER]
+      security:
+        - BearerAuth: []
+      parameters:
+        - $ref: '#/components/parameters/BookingIdParam'
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/PlayerCancelBookingRequest'
+      responses:
+        "200":
+          description: Huỷ đơn thành công
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/BookingDetail'
+        "401":
+          $ref: '#/components/responses/UnauthorizedError'
+        "403":
+          $ref: '#/components/responses/ForbiddenError'
+        "404":
+          $ref: '#/components/responses/NotFoundError'
+        "409":
+          $ref: '#/components/responses/ConflictError'
+        "422":
+          $ref: '#/components/responses/ValidationError'
+
+  /bookings/{id}/owner-cancel:
+    post:
+      tags: [Bookings & Lifecycle]
+      summary: Chủ sân huỷ đơn CONFIRMED do sự cố bất khả kháng
+      description: |
+        **Vai trò được phép:** `OWNER` (sở hữu cơ sở).
+        - Chỉ cho phép với đơn `CONFIRMED` trước giờ bắt đầu chơi (`now < play_start_at`) (`T-11`).
+        - Bắt buộc `cancel_reason` tối thiểu 5 ký tự (khớp `chk_bookings_owner_cancel_reason`).
+        - Ghi `cancelled_by_role = OWNER`, nhả slot, **KHÔNG tính `NO_SHOW`** cho người chơi, và tự động huỷ `match_post` gắn kèm (nếu có).
+      x-roles: [OWNER]
+      security:
+        - BearerAuth: []
+      parameters:
+        - $ref: '#/components/parameters/BookingIdParam'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/OwnerCancelBookingRequest'
+      responses:
+        "200":
+          description: Chủ sân huỷ đơn bất khả kháng thành công
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/BookingDetail'
+        "401":
+          $ref: '#/components/responses/UnauthorizedError'
+        "403":
+          $ref: '#/components/responses/ForbiddenError'
+        "404":
+          $ref: '#/components/responses/NotFoundError'
+        "409":
+          $ref: '#/components/responses/ConflictError'
+        "422":
+          $ref: '#/components/responses/ValidationError'
+
+  /bookings/{id}/complete:
+    post:
+      tags: [Bookings & Lifecycle]
+      summary: Chủ sân xác nhận Hoàn thành ("đã thu tại sân")
+      description: |
+        **Vai trò được phép:** `OWNER` (sở hữu cơ sở).
+        - Chuyển `CONFIRMED -> COMPLETED`, cập nhật `payment_status = PAID_AT_VENUE`, `paid_amount = total_price`, `completed_at = NOW()` (`T-12`).
+        - Cửa sổ hợp lệ: `play_start_at <= now <= play_end_at + 24 hours`. Trạng thái kết thúc bất biến.
+      x-roles: [OWNER]
+      security:
+        - BearerAuth: []
+      parameters:
+        - $ref: '#/components/parameters/BookingIdParam'
+      responses:
+        "200":
+          description: Ghi nhận Hoàn thành và Đã thu tại sân thành công
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/BookingDetail'
+        "401":
+          $ref: '#/components/responses/UnauthorizedError'
+        "403":
+          $ref: '#/components/responses/ForbiddenError'
+        "404":
+          $ref: '#/components/responses/NotFoundError'
+        "409":
+          $ref: '#/components/responses/ConflictError'
+        "422":
+          $ref: '#/components/responses/ValidationError'
+
+  /bookings/{id}/no-show:
+    post:
+      tags: [Bookings & Lifecycle]
+      summary: Chủ sân đánh dấu người chơi vắng mặt (NO_SHOW)
+      description: |
+        **Vai trò được phép:** `OWNER` (sở hữu cơ sở).
+        - Chuyển `CONFIRMED -> NO_SHOW`, giữ `payment_status = UNPAID`, đặt `booking_slots.is_active = false`, tạo bản ghi `no_show_records` và tăng `users.no_show_count += 1` (`T-13`).
+        - Cửa sổ hợp lệ: `play_start_at + 15 minutes <= now <= play_end_at + 24 hours`. Trạng thái kết thúc bất biến.
+      x-roles: [OWNER]
+      security:
+        - BearerAuth: []
+      parameters:
+        - $ref: '#/components/parameters/BookingIdParam'
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/MarkNoShowRequest'
+      responses:
+        "200":
+          description: Ghi nhận NO_SHOW vào hồ sơ người chơi thành công
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/BookingDetail'
+        "401":
+          $ref: '#/components/responses/UnauthorizedError'
+        "403":
+          $ref: '#/components/responses/ForbiddenError'
+        "404":
+          $ref: '#/components/responses/NotFoundError'
+        "409":
+          $ref: '#/components/responses/ConflictError'
+        "422":
+          $ref: '#/components/responses/ValidationError'
+
+  /bookings/me:
+    get:
+      tags: [Bookings & Lifecycle]
+      summary: Xem lịch sử đơn đặt sân của Người chơi
+      description: "**Vai trò được phép:** `PLAYER`. Hỗ trợ lọc `eligible_for_match=true` để trả về đúng các đơn `CONFIRMED` còn >= 30 phút trước giờ chơi và chưa có kèo `OPEN`/`FULL` phục vụ Modal Tạo kèo."
+      x-roles: [PLAYER]
+      security:
+        - BearerAuth: []
+      parameters:
+        - name: status
+          in: query
+          required: false
+          schema:
+            $ref: '#/components/schemas/BookingStatus'
+        - name: from_date
+          in: query
+          required: false
+          schema:
+            type: string
+            format: date
+        - name: to_date
+          in: query
+          required: false
+          schema:
+            type: string
+            format: date
+        - name: eligible_for_match
+          in: query
+          required: false
+          description: Nếu `true`, chỉ trả đơn `CONFIRMED` đủ điều kiện tạo kèo mới (`BR-14`).
+          schema:
+            type: boolean
+        - $ref: '#/components/parameters/PageParam'
+        - $ref: '#/components/parameters/LimitParam'
+      responses:
+        "200":
+          description: Danh sách đơn đặt sân của người chơi
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PaginatedBookingsResponse'
+        "401":
+          $ref: '#/components/responses/UnauthorizedError'
+        "403":
+          $ref: '#/components/responses/ForbiddenError'
+
+  /bookings/{id}:
+    get:
+      tags: [Bookings & Lifecycle]
+      summary: Xem chi tiết 1 đơn đặt sân kèm các slot 30p và lịch sử trạng thái
+      description: "**Vai trò được phép:** `PLAYER` (chủ đơn), `OWNER` (chủ cơ sở), `ADMIN`."
+      x-roles: [PLAYER, OWNER, ADMIN]
+      security:
+        - BearerAuth: []
+      parameters:
+        - $ref: '#/components/parameters/BookingIdParam'
+      responses:
+        "200":
+          description: Chi tiết đơn đặt sân
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/BookingDetail'
+        "401":
+          $ref: '#/components/responses/UnauthorizedError'
+        "403":
+          $ref: '#/components/responses/ForbiddenError'
+        "404":
+          $ref: '#/components/responses/NotFoundError'
+
+  /owner/bookings:
+    get:
+      tags: [Bookings & Lifecycle]
+      summary: Danh sách đơn đặt sân theo bộ lọc trạng thái cho Chủ sân
+      description: "**Vai trò được phép:** `OWNER`. Chỉ trả đơn thuộc các cơ sở của `owner_id`. Khi lọc `status=PENDING_CONFIRMATION`, mặc định sắp xếp theo `confirm_expires_at ASC`. Kèm thông tin `no_show_count` của người chơi."
+      x-roles: [OWNER]
+      security:
+        - BearerAuth: []
+      parameters:
+        - name: venue_id
+          in: query
+          required: false
+          schema:
+            type: string
+            format: uuid
+        - name: court_id
+          in: query
+          required: false
+          schema:
+            type: string
+            format: uuid
+        - name: status
+          in: query
+          required: false
+          schema:
+            $ref: '#/components/schemas/BookingStatus'
+        - name: play_date
+          in: query
+          required: false
+          schema:
+            type: string
+            format: date
+        - name: from_date
+          in: query
+          required: false
+          schema:
+            type: string
+            format: date
+        - name: to_date
+          in: query
+          required: false
+          schema:
+            type: string
+            format: date
+        - $ref: '#/components/parameters/PageParam'
+        - $ref: '#/components/parameters/LimitParam'
+      responses:
+        "200":
+          description: Danh sách đơn đặt sân cho Chủ sân
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PaginatedOwnerBookingsResponse'
+        "401":
+          $ref: '#/components/responses/UnauthorizedError'
+        "403":
+          $ref: '#/components/responses/ForbiddenError'
+
+  # ==========================================================================
+  # 6. MATCHMAKING (GHÉP KÈO)
+  # ==========================================================================
+  /matches:
+    get:
+      tags: [Matchmaking]
+      summary: Tìm kiếm & lọc danh sách kèo ghép đang mở
+      description: "**Vai trò được phép:** Public / `PLAYER`. Mặc định trả các `match_posts` có `status = OPEN` và `play_start_at > NOW()`."
+      x-roles: [PUBLIC, PLAYER, OWNER, ADMIN]
+      security:
+        - {}
+        - BearerAuth: []
+      parameters:
+        - name: district
+          in: query
+          required: false
+          schema:
+            type: string
+        - name: venue_id
+          in: query
+          required: false
+          schema:
+            type: string
+            format: uuid
+        - name: play_date
+          in: query
+          required: false
+          schema:
+            type: string
+            format: date
+        - name: skill_level
+          in: query
+          required: false
+          schema:
+            $ref: '#/components/schemas/SkillLevel'
+        - name: status
+          in: query
+          required: false
+          schema:
+            $ref: '#/components/schemas/MatchStatus'
+            default: OPEN
+        - $ref: '#/components/parameters/PageParam'
+        - $ref: '#/components/parameters/LimitParam'
+      responses:
+        "200":
+          description: Danh sách kèo ghép phân trang
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PaginatedMatchPostsResponse'
+    post:
+      tags: [Matchmaking]
+      summary: Tạo kèo tìm người chơi từ đơn đã CONFIRMED
+      description: |
+        **Vai trò được phép:** `PLAYER`.
+        - Bắt buộc truyền `booking_id` (`NOT NULL`) thuộc sở hữu người tạo, đang `CONFIRMED`, còn >= 30 phút trước `play_start_at`, và chưa có kèo `OPEN`/`FULL` (`uq_match_posts_one_active_per_booking`, `BR-14`).
+        - Thông tin `venue_id`, `court_id`, `play_date`, `start_time`, `end_time`, `play_start_at` được tự động kế thừa từ đơn đặt sân gốc.
+      x-roles: [PLAYER]
+      security:
+        - BearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateMatchPostRequest'
+      responses:
+        "201":
+          description: Tạo kèo ghép thành công (OPEN)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MatchPostDetail'
+        "401":
+          $ref: '#/components/responses/UnauthorizedError'
+        "403":
+          $ref: '#/components/responses/ForbiddenError'
+        "409":
+          $ref: '#/components/responses/ConflictError'
+        "422":
+          $ref: '#/components/responses/ValidationError'
+
+  /matches/me:
+    get:
+      tags: [Matchmaking]
+      summary: Xem các kèo do tôi tạo hoặc các kèo tôi đã xin tham gia
+      description: "**Vai trò được phép:** `PLAYER`."
+      x-roles: [PLAYER]
+      security:
+        - BearerAuth: []
+      parameters:
+        - name: scope
+          in: query
+          required: false
+          description: "`hosted`: kèo tôi làm chủ; `joined`: kèo tôi đã gửi yêu cầu tham gia"
+          schema:
+            type: string
+            enum: [hosted, joined]
+            default: hosted
+        - $ref: '#/components/parameters/PageParam'
+        - $ref: '#/components/parameters/LimitParam'
+      responses:
+        "200":
+          description: Danh sách kèo của người chơi
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PaginatedMatchPostsResponse'
+        "401":
+          $ref: '#/components/responses/UnauthorizedError'
+        "403":
+          $ref: '#/components/responses/ForbiddenError'
+
+  /matches/{matchId}:
+    get:
+      tags: [Matchmaking]
+      summary: Xem chi tiết 1 kèo ghép
+      description: "**Vai trò được phép:** Public / `PLAYER`. Thông tin số điện thoại liên hệ của Chủ kèo và thành viên chỉ hiển thị cho Chủ kèo và những người có yêu cầu `APPROVED`."
+      x-roles: [PUBLIC, PLAYER, OWNER, ADMIN]
+      security:
+        - {}
+        - BearerAuth: []
+      parameters:
+        - $ref: '#/components/parameters/MatchIdParam'
+      responses:
+        "200":
+          description: Chi tiết kèo ghép
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MatchPostDetail'
+        "404":
+          $ref: '#/components/responses/NotFoundError'
+
+  /matches/{matchId}/close:
+    post:
+      tags: [Matchmaking]
+      summary: Chủ kèo đóng tuyển sớm (OPEN -> CLOSED)
+      description: "**Vai trò được phép:** `PLAYER` (`host_user_id`). Đóng kèo ngừng nhận thêm người, tự chuyển các `match_requests` còn `PENDING` sang `REJECTED`, giữ nguyên người đã `APPROVED` (`BR-17`)."
+      x-roles: [PLAYER]
+      security:
+        - BearerAuth: []
+      parameters:
+        - $ref: '#/components/parameters/MatchIdParam'
+      responses:
+        "200":
+          description: Đóng kèo thành công
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MatchPostDetail'
+        "401":
+          $ref: '#/components/responses/UnauthorizedError'
+        "403":
+          $ref: '#/components/responses/ForbiddenError'
+        "404":
+          $ref: '#/components/responses/NotFoundError'
+        "409":
+          $ref: '#/components/responses/ConflictError'
+
+  /matches/{matchId}/cancel:
+    post:
+      tags: [Matchmaking]
+      summary: Chủ kèo huỷ bài kèo mà không huỷ đơn đặt sân gốc
+      description: "**Vai trò được phép:** `PLAYER` (`host_user_id`). Chuyển kèo `OPEN`/`FULL` -> `CANCELLED` kèm lý do và huỷ các yêu cầu liên quan (khác với huỷ đồng bộ khi huỷ đơn đặt sân)."
+      x-roles: [PLAYER]
+      security:
+        - BearerAuth: []
+      parameters:
+        - $ref: '#/components/parameters/MatchIdParam'
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                cancelled_reason:
+                  type: string
+                  maxLength: 255
+                  example: "Nhóm đã đủ người quen ngoài hệ thống"
+      responses:
+        "200":
+          description: Huỷ kèo thành công
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MatchPostDetail'
+        "401":
+          $ref: '#/components/responses/UnauthorizedError'
+        "403":
+          $ref: '#/components/responses/ForbiddenError'
+        "404":
+          $ref: '#/components/responses/NotFoundError'
+        "409":
+          $ref: '#/components/responses/ConflictError'
+
+  /matches/{matchId}/requests:
+    get:
+      tags: [Matchmaking]
+      summary: Chủ kèo xem danh sách yêu cầu xin tham gia kèo
+      description: "**Vai trò được phép:** `PLAYER` (`host_user_id`). Kèm thông tin trình độ và `no_show_count` của từng người xin tham gia."
+      x-roles: [PLAYER]
+      security:
+        - BearerAuth: []
+      parameters:
+        - $ref: '#/components/parameters/MatchIdParam'
+        - name: status
+          in: query
+          required: false
+          schema:
+            $ref: '#/components/schemas/MatchRequestStatus'
+      responses:
+        "200":
+          description: Danh sách yêu cầu vào kèo
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data]
+                properties:
+                  data:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/MatchRequestItem'
+        "401":
+          $ref: '#/components/responses/UnauthorizedError'
+        "403":
+          $ref: '#/components/responses/ForbiddenError'
+        "404":
+          $ref: '#/components/responses/NotFoundError'
+    post:
+      tags: [Matchmaking]
+      summary: Gửi yêu cầu xin tham gia kèo
+      description: "**Vai trò được phép:** `PLAYER` (không phải `host_user_id`). Chặn gửi trùng bằng `uq_match_requests_post_requester` (`BR-15`)."
+      x-roles: [PLAYER]
+      security:
+        - BearerAuth: []
+      parameters:
+        - $ref: '#/components/parameters/MatchIdParam'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateMatchRequestInput'
+      responses:
+        "201":
+          description: Gửi yêu cầu thành công (PENDING)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MatchRequestItem'
+        "401":
+          $ref: '#/components/responses/UnauthorizedError'
+        "403":
+          $ref: '#/components/responses/ForbiddenError'
+        "404":
+          $ref: '#/components/responses/NotFoundError'
+        "409":
+          $ref: '#/components/responses/ConflictError'
+        "422":
+          $ref: '#/components/responses/ValidationError'
+
+  /matches/{matchId}/requests/{requestId}/approve:
+    post:
+      tags: [Matchmaking]
+      summary: Chủ kèo duyệt người xin tham gia (SELECT ... FOR UPDATE)
+      description: |
+        **Vai trò được phép:** `PLAYER` (`host_user_id`).
+        - Khóa dòng `match_posts` bằng `SELECT ... FOR UPDATE` chống duyệt vượt `needed_players` (`BR-16`, `NFR-02`).
+        - Nếu `current_joined` chạm `needed_players`, tự động chuyển kèo sang `FULL` và chuyển mọi yêu cầu `PENDING` còn lại sang `REJECTED` (*"Kèo đã đủ người"*).
+      x-roles: [PLAYER]
+      security:
+        - BearerAuth: []
+      parameters:
+        - $ref: '#/components/parameters/MatchIdParam'
+        - $ref: '#/components/parameters/MatchRequestIdParam'
+      responses:
+        "200":
+          description: Duyệt thành viên thành công (kèm trạng thái mới của kèo)
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [request, match]
+                properties:
+                  request:
+                    $ref: '#/components/schemas/MatchRequestItem'
+                  match:
+                    $ref: '#/components/schemas/MatchPostSummary'
+        "401":
+          $ref: '#/components/responses/UnauthorizedError'
+        "403":
+          $ref: '#/components/responses/ForbiddenError'
+        "404":
+          $ref: '#/components/responses/NotFoundError'
+        "409":
+          description: Kèo đã đủ người (`MATCH_ALREADY_FULL`) hoặc yêu cầu đã được xử lý (`REQUEST_ALREADY_PROCESSED`)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
+  /matches/{matchId}/requests/{requestId}/reject:
+    post:
+      tags: [Matchmaking]
+      summary: Chủ kèo từ chối yêu cầu tham gia kèo
+      description: "**Vai trò được phép:** `PLAYER` (`host_user_id`)."
+      x-roles: [PLAYER]
+      security:
+        - BearerAuth: []
+      parameters:
+        - $ref: '#/components/parameters/MatchIdParam'
+        - $ref: '#/components/parameters/MatchRequestIdParam'
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                response_reason:
+                  type: string
+                  maxLength: 255
+                  example: "Trình độ chưa phù hợp nhóm hôm nay"
+      responses:
+        "200":
+          description: Từ chối yêu cầu thành công
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MatchRequestItem'
+        "401":
+          $ref: '#/components/responses/UnauthorizedError'
+        "403":
+          $ref: '#/components/responses/ForbiddenError'
+        "404":
+          $ref: '#/components/responses/NotFoundError'
+        "409":
+          $ref: '#/components/responses/ConflictError'
+
+  /matches/{matchId}/requests/{requestId}/withdraw:
+    post:
+      tags: [Matchmaking]
+      summary: Người chơi rút yêu cầu xin tham gia kèo khi đang PENDING
+      description: "**Vai trò được phép:** `PLAYER` (`requester_id`). Chỉ cho rút khi đang `PENDING`, tăng `withdraw_count` (tối đa 1 lần theo `chk_match_requests_withdraw_limit`)."
+      x-roles: [PLAYER]
+      security:
+        - BearerAuth: []
+      parameters:
+        - $ref: '#/components/parameters/MatchIdParam'
+        - $ref: '#/components/parameters/MatchRequestIdParam'
+      responses:
+        "200":
+          description: Rút yêu cầu thành công
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MatchRequestItem'
+        "401":
+          $ref: '#/components/responses/UnauthorizedError'
+        "403":
+          $ref: '#/components/responses/ForbiddenError'
+        "404":
+          $ref: '#/components/responses/NotFoundError'
+        "409":
+          $ref: '#/components/responses/ConflictError'
+
+  # ==========================================================================
+  # 7. PHASE 4 - OPTIONAL (4 NHÓM CHỨC NĂNG MỞ RỘNG GR2)
+  # ==========================================================================
+  /notifications:
+    get:
+      tags: [Phase 4 - Optional]
+      summary: "[Phase 4 - Optional] Lấy danh sách thông báo in-app"
+      description: "**Vai trò được phép:** `PLAYER`, `OWNER`. Thực hiện ở Phase 4 nếu còn thời gian (`UC-20`)."
+      x-roles: [PLAYER, OWNER]
+      x-phase: Phase 4 - Optional
+      security:
+        - BearerAuth: []
+      parameters:
+        - $ref: '#/components/parameters/PageParam'
+        - $ref: '#/components/parameters/LimitParam'
+      responses:
+        "200":
+          description: Danh sách thông báo in-app
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  unread_count:
+                    type: integer
+                  data:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        id: { type: string, format: uuid }
+                        type: { type: string }
+                        title: { type: string }
+                        body: { type: string }
+                        is_read: { type: boolean }
+                        created_at: { type: string, format: date-time }
+
+  /owner/dashboard/summary:
+    get:
+      tags: [Phase 4 - Optional]
+      summary: "[Phase 4 - Optional] Thống kê doanh thu (PAID_AT_VENUE) & tỉ lệ lấp đầy khung giờ"
+      description: "**Vai trò được phép:** `OWNER`. Tính doanh thu từ đơn `COMPLETED` (`payment_status = PAID_AT_VENUE`) và tỉ lệ lấp đầy tách `NORMAL`/`PEAK` (`UC-21`)."
+      x-roles: [OWNER]
+      x-phase: Phase 4 - Optional
+      security:
+        - BearerAuth: []
+      parameters:
+        - name: venue_id
+          in: query
+          required: false
+          schema:
+            type: string
+            format: uuid
+        - name: from_date
+          in: query
+          required: true
+          schema:
+            type: string
+            format: date
+        - name: to_date
+          in: query
+          required: true
+          schema:
+            type: string
+            format: date
+      responses:
+        "200":
+          description: Báo cáo tổng hợp doanh thu & lấp đầy
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  total_revenue: { type: integer, example: 12400000 }
+                  completed_bookings_count: { type: integer, example: 68 }
+                  occupancy_rate_percent: { type: number, format: float, example: 64.5 }
+                  normal_occupancy_percent: { type: number, format: float, example: 48.0 }
+                  peak_occupancy_percent: { type: number, format: float, example: 89.2 }
+
+  /bookings/recurring:
+    post:
+      tags: [Phase 4 - Optional]
+      summary: "[Phase 4 - Optional] Đặt lịch cố định hằng tuần (4–12 tuần liên tiếp)"
+      description: "**Vai trò được phép:** `PLAYER`, `OWNER`. Kiểm tra xung đột toàn chuỗi trước khi ghi nhận (`BR-20`, `UC-22`)."
+      x-roles: [PLAYER, OWNER]
+      x-phase: Phase 4 - Optional
+      security:
+        - BearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [court_id, start_date, weeks_count, slot_start_times]
+              properties:
+                court_id: { type: string, format: uuid }
+                start_date: { type: string, format: date }
+                weeks_count: { type: integer, minimum: 4, maximum: 12 }
+                slot_start_times:
+                  type: array
+                  minItems: 2
+                  maxItems: 8
+                  items: { type: string, example: "19:00" }
+                skip_conflicts: { type: boolean, default: false }
+      responses:
+        "201":
+          description: Tạo chuỗi lịch cố định thành công
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  recurring_series_id: { type: string, format: uuid }
+                  created_booking_ids:
+                    type: array
+                    items: { type: string, format: uuid }
+        "409":
+          $ref: '#/components/responses/ConflictError'
+
+  /admin/users/{userId}/restriction:
+    delete:
+      tags: [Phase 4 - Optional]
+      summary: "[Phase 4 - Optional] Admin gỡ hạn chế đặt sân do No-show sớm"
+      description: "**Vai trò được phép:** `ADMIN`. Đặt `users.restricted_until = NULL` kèm ghi nhận audit (`BR-13`, `UC-23`)."
+      x-roles: [ADMIN]
+      x-phase: Phase 4 - Optional
+      security:
+        - BearerAuth: []
+      parameters:
+        - $ref: '#/components/parameters/UserIdParam'
+      responses:
+        "200":
+          description: Đã gỡ hạn chế đặt sân thành công
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/UserProfile'
+
+# ============================================================================
+# COMPONENTS
+# ============================================================================
+components:
+  securitySchemes:
+    BearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+      description: "JWT Access Token (15 phút) cấp từ `/auth/login` hoặc `/auth/refresh`."
+
+  parameters:
+    PageParam:
+      name: page
+      in: query
+      required: false
+      schema:
+        type: integer
+        minimum: 1
+        default: 1
+    LimitParam:
+      name: limit
+      in: query
+      required: false
+      schema:
+        type: integer
+        minimum: 1
+        maximum: 100
+        default: 20
+    VenueIdParam:
+      name: venueId
+      in: path
+      required: true
+      schema:
+        type: string
+        format: uuid
+    CourtIdParam:
+      name: courtId
+      in: path
+      required: true
+      schema:
+        type: string
+        format: uuid
+    BookingIdParam:
+      name: id
+      in: path
+      required: true
+      schema:
+        type: string
+        format: uuid
+    MatchIdParam:
+      name: matchId
+      in: path
+      required: true
+      schema:
+        type: string
+        format: uuid
+    MatchRequestIdParam:
+      name: requestId
+      in: path
+      required: true
+      schema:
+        type: string
+        format: uuid
+    UserIdParam:
+      name: userId
+      in: path
+      required: true
+      schema:
+        type: string
+        format: uuid
+
+  responses:
+    UnauthorizedError:
+      description: Thiếu hoặc token JWT không hợp lệ / đã hết hạn
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+          example:
+            statusCode: 401
+            errorCode: "UNAUTHORIZED"
+            message: "Phiên đăng nhập không hợp lệ hoặc đã hết hạn."
+            details: null
+            timestamp: "2026-12-25T10:00:00.000Z"
+    ForbiddenError:
+      description: Không đủ vai trò RBAC hoặc không có quyền sở hữu tài nguyên
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+          example:
+            statusCode: 403
+            errorCode: "FORBIDDEN_RESOURCE_ACCESS"
+            message: "Bạn không có quyền thực hiện thao tác trên tài nguyên này."
+            details: null
+            timestamp: "2026-12-25T10:00:00.000Z"
+    NotFoundError:
+      description: Không tìm thấy tài nguyên yêu cầu
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+          example:
+            statusCode: 404
+            errorCode: "RESOURCE_NOT_FOUND"
+            message: "Không tìm thấy bản ghi tương ứng."
+            details: null
+            timestamp: "2026-12-25T10:00:00.000Z"
+    ConflictError:
+      description: Xung đột dữ liệu hoặc chuyển trạng thái không hợp lệ
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+          example:
+            statusCode: 409
+            errorCode: "BOOKING_STATE_CHANGED"
+            message: "Trạng thái đơn đặt sân đã thay đổi, vui lòng tải lại."
+            details: null
+            timestamp: "2026-12-25T10:00:00.000Z"
+    ValidationError:
+      description: Dữ liệu đầu vào hoặc quy tắc nghiệp vụ thời gian không hợp lệ
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+          example:
+            statusCode: 422
+            errorCode: "VALIDATION_ERROR"
+            message: "Dữ liệu yêu cầu không hợp lệ."
+            details:
+              field_errors:
+                slot_start_times: "Phải chọn từ 2 đến 8 khung giờ 30 phút liền kề."
+            timestamp: "2026-12-25T10:00:00.000Z"
+    TooManyRequestsError:
+      description: Vượt quá giới hạn tần suất yêu cầu (Rate Limit Redis)
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+          example:
+            statusCode: 429
+            errorCode: "RATE_LIMIT_EXCEEDED"
+            message: "Bạn thao tác quá nhanh, vui lòng thử lại sau ít phút."
+            details:
+              retry_after_seconds: 60
+            timestamp: "2026-12-25T10:00:00.000Z"
+
+  schemas:
+    # ------------------------------------------------------------------------
+    # ENUMS (Khớp 100% PostgreSQL ENUM trong docs/02-architecture-and-erd.md)
+    # ------------------------------------------------------------------------
+    UserRole:
+      type: string
+      enum: [PLAYER, OWNER, ADMIN]
+
+    AccountStatus:
+      type: string
+      enum: [ACTIVE, LOCKED]
+
+    SkillLevel:
+      type: string
+      enum: [BEGINNER, INTERMEDIATE, ADVANCED, ANY]
+
+    PlayerSkillLevel:
+      type: string
+      enum: [BEGINNER, INTERMEDIATE, ADVANCED]
+
+    VenueStatus:
+      type: string
+      enum: [PENDING_APPROVAL, ACTIVE, REJECTED, SUSPENDED]
+
+    CourtStatus:
+      type: string
+      enum: [ACTIVE, MAINTENANCE, INACTIVE]
+
+    DayType:
+      type: string
+      enum: [WEEKDAY, WEEKEND]
+
+    PriceRateType:
+      type: string
+      enum: [NORMAL, PEAK]
+
+    BookingStatus:
+      type: string
+      enum:
+        - HOLD
+        - PENDING_CONFIRMATION
+        - CONFIRMED
+        - REJECTED
+        - EXPIRED
+        - CANCELLED
+        - COMPLETED
+        - NO_SHOW
+
+    PaymentStatus:
+      type: string
+      description: "GR2 dùng UNPAID & PAID_AT_VENUE; điểm neo ĐATN (VietQR) sẽ mở rộng DEPOSITED, PAID_ONLINE, REFUNDED."
+      enum: [UNPAID, PAID_AT_VENUE]
+
+    BookingType:
+      type: string
+      enum: [SINGLE, RECURRING]
+
+    HistoryActorType:
+      type: string
+      enum: [PLAYER, OWNER, ADMIN, SYSTEM]
+
+    MatchStatus:
+      type: string
+      enum: [OPEN, FULL, CLOSED, CANCELLED]
+
+    MatchRequestStatus:
+      type: string
+      enum: [PENDING, APPROVED, REJECTED, CANCELLED]
+
+    SlotAvailabilityStatus:
+      type: string
+      description: Trạng thái hiển thị trực quan của từng ô 30 phút trên lưới lịch.
+      enum: [AVAILABLE, HELD, BOOKED, CLOSED]
+
+    # ------------------------------------------------------------------------
+    # COMMON & PAGINATION
+    # ------------------------------------------------------------------------
+    ErrorResponse:
+      type: object
+      required: [statusCode, errorCode, message, timestamp]
+      properties:
+        statusCode:
+          type: integer
+          example: 409
+        errorCode:
+          type: string
+          example: "SLOT_UNAVAILABLE"
+        message:
+          type: string
+          example: "Một hoặc nhiều khung giờ bạn chọn vừa được người khác giữ chỗ."
+        details:
+          type: object
+          nullable: true
+          additionalProperties: true
+        timestamp:
+          type: string
+          format: date-time
+
+    PaginationMeta:
+      type: object
+      required: [page, limit, total, total_pages]
+      properties:
+        page: { type: integer, example: 1 }
+        limit: { type: integer, example: 20 }
+        total: { type: integer, example: 45 }
+        total_pages: { type: integer, example: 3 }
+
+    # ------------------------------------------------------------------------
+    # AUTH & USER SCHEMAS
+    # ------------------------------------------------------------------------
+    RegisterRequest:
+      type: object
+      required: [email, password, full_name, phone, role]
+      properties:
+        email: { type: string, format: email, example: "player01@hust.edu.vn" }
+        password: { type: string, format: password, minLength: 8, maxLength: 72 }
+        full_name: { type: string, minLength: 2, maxLength: 120, example: "Nguyễn Văn An" }
+        phone: { type: string, minLength: 9, maxLength: 20, example: "0912345678" }
+        role:
+          type: string
+          enum: [PLAYER, OWNER]
+        skill_level:
+          $ref: '#/components/schemas/PlayerSkillLevel'
+
+    LoginRequest:
+      type: object
+      required: [email, password]
+      properties:
+        email: { type: string, format: email }
+        password: { type: string, format: password }
+
+    RefreshTokenRequest:
+      type: object
+      required: [refresh_token]
+      properties:
+        refresh_token: { type: string }
+
+    TokenPairResponse:
+      type: object
+      required: [access_token, refresh_token, expires_in_seconds]
+      properties:
+        access_token: { type: string }
+        refresh_token: { type: string }
+        expires_in_seconds: { type: integer, example: 900 }
+
+    AuthResponse:
+      type: object
+      required: [access_token, refresh_token, expires_in_seconds, user]
+      properties:
+        access_token: { type: string }
+        refresh_token: { type: string }
+        expires_in_seconds: { type: integer, example: 900 }
+        user:
+          $ref: '#/components/schemas/UserProfile'
+
+    UserProfile:
+      type: object
+      required: [id, email, full_name, phone, role, account_status, no_show_count, created_at]
+      properties:
+        id: { type: string, format: uuid }
+        email: { type: string, format: email }
+        full_name: { type: string }
+        phone: { type: string }
+        role:
+          $ref: '#/components/schemas/UserRole'
+        account_status:
+          $ref: '#/components/schemas/AccountStatus'
+        skill_level:
+          allOf:
+            - $ref: '#/components/schemas/PlayerSkillLevel'
+          nullable: true
+        no_show_count:
+          type: integer
+          minimum: 0
+          example: 0
+        restricted_until:
+          type: string
+          format: date-time
+          nullable: true
+        created_at: { type: string, format: date-time }
+
+    UpdateProfileRequest:
+      type: object
+      properties:
+        full_name: { type: string, minLength: 2, maxLength: 120 }
+        phone: { type: string, minLength: 9, maxLength: 20 }
+        skill_level:
+          $ref: '#/components/schemas/PlayerSkillLevel'
+
+    NoShowRecord:
+      type: object
+      required: [id, user_id, booking_id, venue_id, recorded_by, recorded_at]
+      properties:
+        id: { type: string, format: uuid }
+        user_id: { type: string, format: uuid }
+        booking_id: { type: string, format: uuid }
+        booking_code: { type: string, example: "SS-20261225-0042" }
+        venue_id: { type: string, format: uuid }
+        venue_name: { type: string }
+        recorded_by: { type: string, format: uuid }
+        note: { type: string, nullable: true }
+        recorded_at: { type: string, format: date-time }
+
+    PaginatedNoShowRecordsResponse:
+      type: object
+      required: [data, meta]
+      properties:
+        data:
+          type: array
+          items:
+            $ref: '#/components/schemas/NoShowRecord'
+        meta:
+          $ref: '#/components/schemas/PaginationMeta'
+
+    PaginatedUsersResponse:
+      type: object
+      required: [data, meta]
+      properties:
+        data:
+          type: array
+          items:
+            $ref: '#/components/schemas/UserProfile'
+        meta:
+          $ref: '#/components/schemas/PaginationMeta'
+
+    UpdateUserStatusRequest:
+      type: object
+      required: [account_status]
+      properties:
+        account_status:
+          $ref: '#/components/schemas/AccountStatus'
+        reason:
+          type: string
+          maxLength: 255
+
+    # ------------------------------------------------------------------------
+    # VENUE, COURT, OPERATING HOURS & PRICE RULES SCHEMAS
+    # ------------------------------------------------------------------------
+    Venue:
+      type: object
+      required: [id, owner_id, name, address, district, city, phone, amenities, auto_confirm, status, created_at]
+      properties:
+        id: { type: string, format: uuid }
+        owner_id: { type: string, format: uuid }
+        name: { type: string, example: "Sân Cầu Lông Bách Khoa Arena" }
+        address: { type: string, example: "Số 1 Đại Cồ Việt" }
+        district: { type: string, example: "Hai Bà Trưng" }
+        city: { type: string, example: "Hà Nội" }
+        phone: { type: string, example: "0988112233" }
+        description: { type: string, nullable: true }
+        amenities:
+          type: array
+          items: { type: string }
+          example: ["PARKING", "SHOWER", "CANTEEN", "WIFI"]
+        auto_confirm: { type: boolean, example: false }
+        status:
+          $ref: '#/components/schemas/VenueStatus'
+        rejection_reason: { type: string, nullable: true }
+        approved_by: { type: string, format: uuid, nullable: true }
+        approved_at: { type: string, format: date-time, nullable: true }
+        created_at: { type: string, format: date-time }
+        updated_at: { type: string, format: date-time }
+
+    VenueSummary:
+      allOf:
+        - $ref: '#/components/schemas/Venue'
+        - type: object
+          required: [active_courts_count, min_hourly_price, max_hourly_price]
+          properties:
+            active_courts_count: { type: integer, example: 6 }
+            min_hourly_price: { type: integer, example: 80000 }
+            max_hourly_price: { type: integer, example: 120000 }
+
+    AdminVenueItem:
+      allOf:
+        - $ref: '#/components/schemas/Venue'
+        - type: object
+          properties:
+            owner_name: { type: string }
+            owner_phone: { type: string }
+            courts_count: { type: integer }
+            has_valid_pricing: { type: boolean }
+
+    VenueDetail:
+      allOf:
+        - $ref: '#/components/schemas/Venue'
+        - type: object
+          required: [courts, operating_hours, price_rules]
+          properties:
+            courts:
+              type: array
+              items:
+                $ref: '#/components/schemas/Court'
+            operating_hours:
+              type: array
+              items:
+                $ref: '#/components/schemas/OperatingHour'
+            price_rules:
+              type: array
+              items:
+                $ref: '#/components/schemas/PriceRule'
+
+    CreateVenueRequest:
+      type: object
+      required: [name, address, district, phone]
+      properties:
+        name: { type: string, minLength: 3, maxLength: 150 }
+        address: { type: string, minLength: 5, maxLength: 255 }
+        district: { type: string, minLength: 2, maxLength: 100 }
+        city: { type: string, default: "Hà Nội", maxLength: 100 }
+        phone: { type: string, minLength: 9, maxLength: 20 }
+        description: { type: string, nullable: true }
+        amenities:
+          type: array
+          items: { type: string }
+          default: []
+        auto_confirm: { type: boolean, default: false }
+
+    UpdateVenueRequest:
+      type: object
+      properties:
+        name: { type: string, minLength: 3, maxLength: 150 }
+        address: { type: string, minLength: 5, maxLength: 255 }
+        district: { type: string, minLength: 2, maxLength: 100 }
+        city: { type: string, maxLength: 100 }
+        phone: { type: string, minLength: 9, maxLength: 20 }
+        description: { type: string, nullable: true }
+        amenities:
+          type: array
+          items: { type: string }
+        auto_confirm: { type: boolean }
+
+    RejectVenueRequest:
+      type: object
+      required: [rejection_reason]
+      properties:
+        rejection_reason:
+          type: string
+          minLength: 5
+          maxLength: 255
+          example: "Thiếu địa chỉ cụ thể và số điện thoại liên hệ không hợp lệ."
+
+    Court:
+      type: object
+      required: [id, venue_id, name, sport_type, is_indoor, status, display_order]
+      properties:
+        id: { type: string, format: uuid }
+        venue_id: { type: string, format: uuid }
+        name: { type: string, example: "Sân 1" }
+        sport_type: { type: string, example: "BADMINTON" }
+        surface_type: { type: string, nullable: true, example: "THAM_PVC" }
+        is_indoor: { type: boolean, example: true }
+        status:
+          $ref: '#/components/schemas/CourtStatus'
+        display_order: { type: integer, example: 1 }
+
+    CreateCourtRequest:
+      type: object
+      required: [name]
+      properties:
+        name: { type: string, minLength: 1, maxLength: 80, example: "Sân 1" }
+        surface_type: { type: string, nullable: true, maxLength: 50, example: "THAM_PVC" }
+        is_indoor: { type: boolean, default: true }
+        display_order: { type: integer, minimum: 0, default: 0 }
+
+    UpdateCourtRequest:
+      type: object
+      properties:
+        name: { type: string, minLength: 1, maxLength: 80 }
+        surface_type: { type: string, nullable: true, maxLength: 50 }
+        is_indoor: { type: boolean }
+        status:
+          $ref: '#/components/schemas/CourtStatus'
+        display_order: { type: integer, minimum: 0 }
+
+    OperatingHour:
+      type: object
+      required: [day_of_week, open_time, close_time, is_closed]
+      properties:
+        id: { type: string, format: uuid }
+        day_of_week:
+          type: integer
+          minimum: 1
+          maximum: 7
+          description: "Chuẩn ISO: 1 = Thứ 2 .. 7 = Chủ nhật"
+        open_time:
+          type: string
+          pattern: "^([01][0-9]|2[0-3]):(00|30)$"
+          example: "05:00"
+        close_time:
+          type: string
+          pattern: "^([01][0-9]|2[0-3]):(00|30)$"
+          example: "22:00"
+        is_closed: { type: boolean, default: false }
+
+    UpsertOperatingHoursRequest:
+      type: object
+      required: [items]
+      properties:
+        items:
+          type: array
+          minItems: 7
+          maxItems: 7
+          items:
+            $ref: '#/components/schemas/OperatingHour'
+
+    PriceRule:
+      type: object
+      required: [id, venue_id, day_type, rate_type, start_time, end_time, hourly_price]
+      properties:
+        id: { type: string, format: uuid }
+        venue_id: { type: string, format: uuid }
+        court_id: { type: string, format: uuid, nullable: true }
+        day_type:
+          $ref: '#/components/schemas/DayType'
+        rate_type:
+          $ref: '#/components/schemas/PriceRateType'
+        start_time: { type: string, example: "17:00" }
+        end_time: { type: string, example: "22:00" }
+        hourly_price: { type: integer, minimum: 1000, multipleOf: 1000, example: 120000 }
+        slot_price:
+          type: integer
+          readOnly: true
+          description: "Giá quy đổi cho 1 slot 30 phút (= hourly_price / 2)"
+          example: 60000
+
+    PriceRuleInput:
+      type: object
+      required: [rate_type, start_time, end_time, hourly_price]
+      properties:
+        rate_type:
+          $ref: '#/components/schemas/PriceRateType'
+        start_time:
+          type: string
+          pattern: "^([01][0-9]|2[0-3]):(00|30)$"
+          example: "05:00"
+        end_time:
+          type: string
+          pattern: "^([01][0-9]|2[0-3]):(00|30)$"
+          example: "17:00"
+        hourly_price:
+          type: integer
+          minimum: 1000
+          multipleOf: 1000
+          example: 80000
+
+    ReplacePriceRulesRequest:
+      type: object
+      required: [day_type, rules]
+      properties:
+        day_type:
+          $ref: '#/components/schemas/DayType'
+        court_id:
+          type: string
+          format: uuid
+          nullable: true
+          description: "NULL để cấu hình bảng giá chung toàn cơ sở"
+        rules:
+          type: array
+          minItems: 1
+          items:
+            $ref: '#/components/schemas/PriceRuleInput'
+
+    UpdatePriceRuleRequest:
+      type: object
+      properties:
+        rate_type:
+          $ref: '#/components/schemas/PriceRateType'
+        hourly_price:
+          type: integer
+          minimum: 1000
+          multipleOf: 1000
+
+    PaginatedVenueSummaryResponse:
+      type: object
+      required: [data, meta]
+      properties:
+        data:
+          type: array
+          items:
+            $ref: '#/components/schemas/VenueSummary'
+        meta:
+          $ref: '#/components/schemas/PaginationMeta'
+
+    PaginatedAdminVenuesResponse:
+      type: object
+      required: [data, meta]
+      properties:
+        data:
+          type: array
+          items:
+            $ref: '#/components/schemas/AdminVenueItem'
+        meta:
+          $ref: '#/components/schemas/PaginationMeta'
+
+    # ------------------------------------------------------------------------
+    # AVAILABILITY GRID (30-MIN SLOTS)
+    # ------------------------------------------------------------------------
+    AvailabilitySlot:
+      type: object
+      required: [slot_start_time, slot_end_time, status, rate_type, slot_price, is_mine]
+      properties:
+        slot_start_time: { type: string, example: "18:00" }
+        slot_end_time: { type: string, example: "18:30" }
+        status:
+          $ref: '#/components/schemas/SlotAvailabilityStatus'
+        booking_status:
+          allOf:
+            - $ref: '#/components/schemas/BookingStatus'
+          nullable: true
+          description: "Trạng thái chi tiết của đơn chiếm chỗ (HOLD / PENDING_CONFIRMATION / CONFIRMED / COMPLETED), NULL nếu AVAILABLE hoặc CLOSED."
+        rate_type:
+          allOf:
+            - $ref: '#/components/schemas/PriceRateType'
+          nullable: true
+        slot_price:
+          type: integer
+          description: "Đơn giá VNĐ cho slot 30 phút này"
+          example: 60000
+        hold_expires_at:
+          type: string
+          format: date-time
+          nullable: true
+        is_mine:
+          type: boolean
+          description: "TRUE nếu slot đang thuộc phiên HOLD/BOOKED của chính user đang đăng nhập"
+          example: false
+
+    CourtAvailabilityRow:
+      type: object
+      required: [court_id, court_name, court_status, slots]
+      properties:
+        court_id: { type: string, format: uuid }
+        court_name: { type: string, example: "Sân 1" }
+        court_status:
+          $ref: '#/components/schemas/CourtStatus'
+        slots:
+          type: array
+          items:
+            $ref: '#/components/schemas/AvailabilitySlot'
+
+    VenueAvailabilityResponse:
+      type: object
+      required: [venue_id, play_date, is_closed, open_time, close_time, slot_duration_minutes, server_time, courts]
+      properties:
+        venue_id: { type: string, format: uuid }
+        venue_name: { type: string }
+        auto_confirm: { type: boolean }
+        play_date: { type: string, format: date, example: "2026-12-25" }
+        is_closed: { type: boolean, example: false }
+        open_time: { type: string, nullable: true, example: "05:00" }
+        close_time: { type: string, nullable: true, example: "22:00" }
+        slot_duration_minutes: { type: integer, example: 30 }
+        server_time: { type: string, format: date-time }
+        courts:
+          type: array
+          items:
+            $ref: '#/components/schemas/CourtAvailabilityRow'
+
+    # ------------------------------------------------------------------------
+    # BOOKING & LIFECYCLE SCHEMAS
+    # ------------------------------------------------------------------------
+    CreateBookingHoldRequest:
+      type: object
+      required: [court_id, play_date, slot_start_times]
+      properties:
+        court_id: { type: string, format: uuid }
+        play_date: { type: string, format: date, example: "2026-12-25" }
+        slot_start_times:
+          type: array
+          minItems: 2
+          maxItems: 8
+          description: "Danh sách 2–8 mốc bắt đầu của các slot 30 phút liền kề"
+          items:
+            type: string
+            pattern: "^([01][0-9]|2[0-3]):(00|30)$"
+          example: ["16:30", "17:00", "17:30"]
+
+    SubmitBookingRequest:
+      type: object
+      properties:
+        player_note:
+          type: string
+          maxLength: 500
+          example: "Nhờ chuẩn bị thêm 1 ống cầu Hải Yến tại quầy."
+
+    RejectBookingRequest:
+      type: object
+      required: [rejected_reason]
+      properties:
+        rejected_reason:
+          type: string
+          minLength: 5
+          maxLength: 255
+          example: "Sân 1 đang sửa lưới đột xuất trong khung giờ này."
+
+    PlayerCancelBookingRequest:
+      type: object
+      properties:
+        cancel_reason:
+          type: string
+          maxLength: 255
+          example: "Nhóm thay đổi lịch công tác đột xuất."
+
+    OwnerCancelBookingRequest:
+      type: object
+      required: [cancel_reason]
+      properties:
+        cancel_reason:
+          type: string
+          minLength: 5
+          maxLength: 255
+          example: "Sự cố mất điện diện rộng tại khu vực cơ sở."
+
+    MarkNoShowRequest:
+      type: object
+      properties:
+        note:
+          type: string
+          maxLength: 255
+          example: "Đã gọi điện 3 lần sau 15 phút nhưng khách không đến sân."
+
+    BookingSlotItem:
+      type: object
+      required: [id, slot_start_time, slot_end_time, rate_type, slot_price, is_active]
+      properties:
+        id: { type: string, format: uuid }
+        slot_start_time: { type: string, example: "16:30" }
+        slot_end_time: { type: string, example: "17:00" }
+        rate_type:
+          $ref: '#/components/schemas/PriceRateType'
+        slot_price: { type: integer, example: 40000 }
+        is_active: { type: boolean, example: true }
+
+    BookingStatusHistoryItem:
+      type: object
+      required: [id, to_status, actor_type, created_at]
+      properties:
+        id: { type: string, format: uuid }
+        from_status:
+          allOf:
+            - $ref: '#/components/schemas/BookingStatus'
+          nullable: true
+        to_status:
+          $ref: '#/components/schemas/BookingStatus'
+        actor_id: { type: string, format: uuid, nullable: true }
+        actor_type:
+          $ref: '#/components/schemas/HistoryActorType'
+        reason: { type: string, nullable: true }
+        created_at: { type: string, format: date-time }
+
+    BookingSummary:
+      type: object
+      required:
+        - id
+        - booking_code
+        - player_id
+        - venue_id
+        - court_id
+        - play_date
+        - start_time
+        - end_time
+        - play_start_at
+        - play_end_at
+        - slot_count
+        - status
+        - payment_status
+        - total_price
+        - deposit_amount
+        - paid_amount
+        - created_at
+      properties:
+        id: { type: string, format: uuid }
+        booking_code: { type: string, example: "SS-20261225-0042" }
+        player_id: { type: string, format: uuid }
+        venue_id: { type: string, format: uuid }
+        venue_name: { type: string }
+        court_id: { type: string, format: uuid }
+        court_name: { type: string }
+        play_date: { type: string, format: date, example: "2026-12-25" }
+        start_time: { type: string, example: "16:30" }
+        end_time: { type: string, example: "18:00" }
+        play_start_at: { type: string, format: date-time }
+        play_end_at: { type: string, format: date-time }
+        slot_count: { type: integer, minimum: 2, maximum: 8, example: 3 }
+        status:
+          $ref: '#/components/schemas/BookingStatus'
+        payment_status:
+          $ref: '#/components/schemas/PaymentStatus'
+        total_price: { type: integer, example: 160000 }
+        deposit_amount: { type: integer, example: 0 }
+        paid_amount: { type: integer, example: 0 }
+        hold_expires_at: { type: string, format: date-time, nullable: true }
+        confirm_expires_at: { type: string, format: date-time, nullable: true }
+        submitted_at: { type: string, format: date-time, nullable: true }
+        confirmed_at: { type: string, format: date-time, nullable: true }
+        completed_at: { type: string, format: date-time, nullable: true }
+        rejected_reason: { type: string, nullable: true }
+        cancelled_by_user_id: { type: string, format: uuid, nullable: true }
+        cancelled_by_role:
+          allOf:
+            - $ref: '#/components/schemas/UserRole'
+          nullable: true
+        cancel_reason: { type: string, nullable: true }
+        cancelled_at: { type: string, format: date-time, nullable: true }
+        player_note: { type: string, nullable: true }
+        booking_type:
+          $ref: '#/components/schemas/BookingType'
+        active_match_post_id: { type: string, format: uuid, nullable: true }
+        created_at: { type: string, format: date-time }
+
+    BookingDetail:
+      allOf:
+        - $ref: '#/components/schemas/BookingSummary'
+        - type: object
+          required: [slots, status_histories]
+          properties:
+            slots:
+              type: array
+              items:
+                $ref: '#/components/schemas/BookingSlotItem'
+            status_histories:
+              type: array
+              items:
+                $ref: '#/components/schemas/BookingStatusHistoryItem'
+
+    OwnerBookingItem:
+      allOf:
+        - $ref: '#/components/schemas/BookingSummary'
+        - type: object
+          required: [player_full_name, player_phone, player_no_show_count]
+          properties:
+            player_full_name: { type: string, example: "Nguyễn Văn An" }
+            player_phone: { type: string, example: "0912345678" }
+            player_no_show_count: { type: integer, example: 1 }
+
+    PaginatedBookingsResponse:
+      type: object
+      required: [data, meta]
+      properties:
+        data:
+          type: array
+          items:
+            $ref: '#/components/schemas/BookingSummary'
+        meta:
+          $ref: '#/components/schemas/PaginationMeta'
+
+    PaginatedOwnerBookingsResponse:
+      type: object
+      required: [data, meta]
+      properties:
+        data:
+          type: array
+          items:
+            $ref: '#/components/schemas/OwnerBookingItem'
+        meta:
+          $ref: '#/components/schemas/PaginationMeta'
+
+    # ------------------------------------------------------------------------
+    # MATCHMAKING SCHEMAS
+    # ------------------------------------------------------------------------
+    CreateMatchPostRequest:
+      type: object
+      required: [booking_id, needed_players, skill_level]
+      properties:
+        booking_id:
+          type: string
+          format: uuid
+          description: "Bắt buộc thuộc đơn CONFIRMED của người tạo (Q4)"
+        needed_players:
+          type: integer
+          minimum: 1
+          maximum: 10
+          example: 2
+        skill_level:
+          $ref: '#/components/schemas/SkillLevel'
+        cost_per_player:
+          type: integer
+          minimum: 0
+          nullable: true
+          example: 40000
+        description:
+          type: string
+          maxLength: 500
+          nullable: true
+          description: "Ghi chú kèo (VD: cầu chia đều, đánh đôi nam nữ vui vẻ)"
+          example: "Thiếu 2 bạn đánh trình độ trung bình, chia tiền sân + cầu tại sân."
+
+    MatchPostSummary:
+      type: object
+      required:
+        - id
+        - booking_id
+        - host_user_id
+        - venue_id
+        - court_id
+        - play_date
+        - start_time
+        - end_time
+        - play_start_at
+        - needed_players
+        - current_joined
+        - skill_level
+        - status
+        - created_at
+      properties:
+        id: { type: string, format: uuid }
+        booking_id: { type: string, format: uuid }
+        host_user_id: { type: string, format: uuid }
+        host_full_name: { type: string }
+        venue_id: { type: string, format: uuid }
+        venue_name: { type: string }
+        venue_district: { type: string }
+        court_id: { type: string, format: uuid }
+        court_name: { type: string }
+        play_date: { type: string, format: date, example: "2026-12-25" }
+        start_time: { type: string, example: "18:00" }
+        end_time: { type: string, example: "19:30" }
+        play_start_at: { type: string, format: date-time }
+        needed_players: { type: integer, minimum: 1, maximum: 10, example: 2 }
+        current_joined: { type: integer, minimum: 0, example: 1 }
+        skill_level:
+          $ref: '#/components/schemas/SkillLevel'
+        cost_per_player: { type: integer, nullable: true, example: 40000 }
+        description: { type: string, nullable: true }
+        status:
+          $ref: '#/components/schemas/MatchStatus'
+        closed_at: { type: string, format: date-time, nullable: true }
+        cancelled_reason: { type: string, nullable: true }
+        my_request_status:
+          allOf:
+            - $ref: '#/components/schemas/MatchRequestStatus'
+          nullable: true
+          description: "Trạng thái yêu cầu tham gia của user hiện tại (nếu có)"
+        created_at: { type: string, format: date-time }
+
+    MatchParticipant:
+      type: object
+      required: [user_id, full_name, skill_level]
+      properties:
+        user_id: { type: string, format: uuid }
+        full_name: { type: string }
+        skill_level:
+          $ref: '#/components/schemas/PlayerSkillLevel'
+        phone:
+          type: string
+          nullable: true
+          description: "Chỉ trả về cho Chủ kèo và thành viên đã APPROVED"
+
+    MatchPostDetail:
+      allOf:
+        - $ref: '#/components/schemas/MatchPostSummary'
+        - type: object
+          required: [approved_participants]
+          properties:
+            host_phone:
+              type: string
+              nullable: true
+              description: "Chỉ hiển thị khi người xem là Chủ kèo hoặc đã được APPROVED"
+            approved_participants:
+              type: array
+              items:
+                $ref: '#/components/schemas/MatchParticipant'
+
+    CreateMatchRequestInput:
+      type: object
+      required: [requester_skill_level]
+      properties:
+        requester_skill_level:
+          $ref: '#/components/schemas/PlayerSkillLevel'
+        message:
+          type: string
+          maxLength: 300
+          nullable: true
+          example: "Mình đánh khá đều, có thể đến sớm 10 phút."
+
+    MatchRequestItem:
+      type: object
+      required: [id, match_post_id, requester_id, requester_skill_level, status, created_at]
+      properties:
+        id: { type: string, format: uuid }
+        match_post_id: { type: string, format: uuid }
+        requester_id: { type: string, format: uuid }
+        requester_full_name: { type: string }
+        requester_phone:
+          type: string
+          nullable: true
+          description: "Hiển thị cho Chủ kèo sau khi APPROVED hoặc khi xem danh sách duyệt"
+        requester_no_show_count: { type: integer, example: 0 }
+        requester_skill_level:
+          $ref: '#/components/schemas/PlayerSkillLevel'
+        message: { type: string, nullable: true }
+        status:
+          $ref: '#/components/schemas/MatchRequestStatus'
+        withdraw_count: { type: integer, minimum: 0, maximum: 1 }
+        response_reason: { type: string, nullable: true }
+        responded_by: { type: string, format: uuid, nullable: true }
+        responded_at: { type: string, format: date-time, nullable: true }
+        created_at: { type: string, format: date-time }
+
+    PaginatedMatchPostsResponse:
+      type: object
+      required: [data, meta]
+      properties:
+        data:
+          type: array
+          items:
+            $ref: '#/components/schemas/MatchPostSummary'
+        meta:
+          $ref: '#/components/schemas/PaginationMeta'

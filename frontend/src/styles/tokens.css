@@ -1,0 +1,102 @@
+/* src/styles/tokens.css — Design Tokens bám sát docs/05-wireframes-and-ux-flows.md */
+
+:root {
+  /* 1. Màu thương hiệu & trung tính */
+  --color-primary: #1d4ed8;
+  --color-primary-hover: #1e40af;
+  --color-primary-soft: #eff6ff;
+  --color-bg-page: #f8fafc;
+  --color-bg-surface: #ffffff;
+  --color-bg-subtle: #f1f5f9;
+  --color-border: #e2e8f0;
+  --color-border-strong: #cbd5e1;
+  --color-text-primary: #0f172a;
+  --color-text-secondary: #475569;
+  --color-text-muted: #64748b;
+
+  /* 2. Bảng 5 màu trạng thái ô lịch 30 phút (WCAG AA) */
+  /* [1] Trống (AVAILABLE) */
+  --slot-available-bg: #ffffff;
+  --slot-available-border: #cbd5e1;
+  --slot-available-text: #0f172a;
+  --slot-available-hover-bg: #ecfdf5;
+  --slot-available-hover-border: #10b981;
+
+  /* [2] Đang chọn (SELECTED) */
+  --slot-selected-bg: #1d4ed8;
+  --slot-selected-border: #1e3a8a;
+  --slot-selected-text: #ffffff;
+
+  /* [3] Đang giữ chỗ tạm (HELD — TTL 5 phút) */
+  --slot-held-bg: #fef3c7;
+  --slot-held-border: #f59e0b;
+  --slot-held-text: #92400e;
+
+  /* [4] Đã đặt / Chờ duyệt (BOOKED: PENDING_CONFIRMATION / CONFIRMED) */
+  --slot-booked-bg: #fee2e2;
+  --slot-booked-border: #ef4444;
+  --slot-booked-text: #991b1b;
+
+  /* [5] Đóng cửa / Bảo trì / Đã qua giờ (CLOSED) */
+  --slot-closed-bg: #e2e8f0;
+  --slot-closed-border: #cbd5e1;
+  --slot-closed-text: #64748b;
+
+  /* Nhấn mạnh khung giờ cao điểm (PEAK) */
+  --slot-peak-dot: #ea580c;
+
+  /* 3. Màu ngữ nghĩa cho Badge & Cảnh báo */
+  --color-success-bg: #dcfce7;
+  --color-success-text: #166534;
+  --color-warning-bg: #fef3c7;
+  --color-warning-text: #92400e;
+  --color-danger-bg: #fee2e2;
+  --color-danger-text: #991b1b;
+  --color-info-bg: #dbeafe;
+  --color-info-text: #1e40af;
+  --color-neutral-bg: #f1f5f9;
+  --color-neutral-text: #475569;
+
+  /* 4. Spacing scale (bội số 4px) */
+  --space-1: 4px;
+  --space-2: 8px;
+  --space-3: 12px;
+  --space-4: 16px;
+  --space-5: 20px;
+  --space-6: 24px;
+  --space-8: 32px;
+  --space-12: 48px;
+
+  /* 5. Typography */
+  --font-sans: "Inter", "Segoe UI", system-ui, -apple-system, sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+  --text-xs: 0.75rem;
+  --text-sm: 0.875rem;
+  --text-base: 1rem;
+  --text-lg: 1.125rem;
+  --text-xl: 1.25rem;
+  --text-2xl: 1.5rem;
+
+  /* 6. Bo góc, Đổ bóng & Kích thước lưới lịch */
+  --radius-sm: 6px;
+  --radius-md: 10px;
+  --radius-lg: 14px;
+  --radius-full: 9999px;
+  --shadow-sm: 0 1px 2px rgba(15, 23, 42, 0.06);
+  --shadow-md: 0 4px 12px rgba(15, 23, 42, 0.1);
+  --shadow-sticky-col: 4px 0 8px -2px rgba(15, 23, 42, 0.08);
+  --shadow-sticky-footer: 0 -4px 16px rgba(15, 23, 42, 0.1);
+
+  --grid-court-col-width: 132px;
+  --grid-slot-col-width: 68px;
+  --grid-row-height: 52px;
+
+  /* 7. Phân tầng Z-index chuẩn */
+  --z-grid-header: 20;
+  --z-grid-sticky-col: 25;
+  --z-grid-corner: 30;
+  --z-app-navbar: 40;
+  --z-sticky-footer: 50;
+  --z-modal-backdrop: 100;
+  --z-toast: 200;
+}

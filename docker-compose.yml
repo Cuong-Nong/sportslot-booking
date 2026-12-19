@@ -1,0 +1,95 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: sportslot-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-sportslot}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-sportslot_dev_password}
+      POSTGRES_DB: ${POSTGRES_DB:-sportslot_db}
+      TZ: Asia/Ho_Chi_Minh
+    ports:
+      - "${POSTGRES_PORT:-5432}:5432"
+    volumes:
+      - sportslot_pg_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-sportslot} -d ${POSTGRES_DB:-sportslot_db}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  redis:
+    image: redis:7-alpine
+    container_name: sportslot-redis
+    restart: unless-stopped
+    command: ["redis-server", "--appendonly", "yes"]
+    ports:
+      - "${REDIS_PORT:-6379}:6379"
+    volumes:
+      - sportslot_redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  backend:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile.dev
+    container_name: sportslot-backend
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    environment:
+      NODE_ENV: development
+      PORT: 3000
+      DATABASE_URL: postgresql://${POSTGRES_USER:-sportslot}:${POSTGRES_PASSWORD:-sportslot_dev_password}@postgres:5432/${POSTGRES_DB:-sportslot_db}?schema=public
+      REDIS_ENABLED: "true"
+      REDIS_HOST: redis
+      REDIS_PORT: 6379
+      REDIS_PASSWORD: ${REDIS_PASSWORD:-}
+      JWT_ACCESS_SECRET: ${JWT_ACCESS_SECRET:-sportslot_dev_access_secret_change_me_32chars}
+      JWT_REFRESH_SECRET: ${JWT_REFRESH_SECRET:-sportslot_dev_refresh_secret_change_me_32chars}
+      JWT_ACCESS_EXPIRES_IN: ${JWT_ACCESS_EXPIRES_IN:-15m}
+      JWT_REFRESH_EXPIRES_IN: ${JWT_REFRESH_EXPIRES_IN:-7d}
+      BOOKING_HOLD_TTL_SECONDS: ${BOOKING_HOLD_TTL_SECONDS:-300}
+      OWNER_CONFIRM_TTL_SECONDS: ${OWNER_CONFIRM_TTL_SECONDS:-1800}
+      BOOKING_CANCEL_CUTOFF_HOURS: ${BOOKING_CANCEL_CUTOFF_HOURS:-2}
+      BOOKING_MIN_LEAD_TIME_MINUTES: ${BOOKING_MIN_LEAD_TIME_MINUTES:-15}
+      BOOKING_EXPIRY_CRON_SECONDS: ${BOOKING_EXPIRY_CRON_SECONDS:-15}
+      NO_SHOW_GRACE_PERIOD_MINUTES: ${NO_SHOW_GRACE_PERIOD_MINUTES:-15}
+      CHECKIN_WINDOW_AFTER_END_HOURS: ${CHECKIN_WINDOW_AFTER_END_HOURS:-24}
+      CORS_ORIGIN: ${CORS_ORIGIN:-http://localhost:5173}
+    ports:
+      - "${BACKEND_PORT:-3000}:3000"
+    volumes:
+      - ./backend:/app
+      - backend_node_modules:/app/node_modules
+
+  frontend:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile.dev
+    container_name: sportslot-frontend
+    restart: unless-stopped
+    depends_on:
+      - backend
+    environment:
+      VITE_API_BASE_URL: ${VITE_API_BASE_URL:-http://localhost:3000/api/v1}
+      VITE_SOCKET_URL: ${VITE_SOCKET_URL:-http://localhost:3000}
+      CHOKIDAR_USEPOLLING: "true"
+    ports:
+      - "${FRONTEND_PORT:-5173}:5173"
+    volumes:
+      - ./frontend:/app
+      - frontend_node_modules:/app/node_modules
+
+volumes:
+  sportslot_pg_data:
+  sportslot_redis_data:
+  backend_node_modules:
+  frontend_node_modules:
